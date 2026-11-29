@@ -24,6 +24,10 @@ from src.trainer.batch import prepare_batch
 from src.trainer.checkpoint import load_weights
 
 
+class RecoverableBatchOOM(torch.cuda.OutOfMemoryError):
+    """A batch ran out of memory before entering any optimizer update."""
+
+
 class BaseTrainer(ABC):
     """Run training and validation around a task-specific batch step."""
 
@@ -142,24 +146,27 @@ class BaseTrainer(ABC):
                 )
             ):
                 try:
-                    batch = self._process_training_batch(
+                    processed = self._process_training_batch(
                         batch,
                         metrics=self.train_metrics,
                     )
-                except torch.cuda.OutOfMemoryError as e:
-                    if self.skip_oom:
-                        emit_event(
-                            self.logger,
-                            "batch.skipped",
-                            level=WARNING,
-                            epoch=epoch,
-                            batch=batch_idx,
-                            reason="out_of_memory",
-                        )
-                        torch.cuda.empty_cache()
-                        continue
-                    else:
-                        raise e
+                except RecoverableBatchOOM:
+                    if not self.skip_oom:
+                        raise
+                    processed = None
+                if processed is None:
+                    self.optimizer.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    emit_event(
+                        self.logger,
+                        "batch.skipped",
+                        level=WARNING,
+                        epoch=epoch,
+                        batch=batch_idx,
+                        reason="out_of_memory",
+                    )
+                    continue
+                batch = processed
 
                 self.train_metrics.update("grad_norm", self._get_grad_norm())
 
@@ -381,10 +388,12 @@ class BaseInferencer(ABC):
         self, splits: Sequence[str] | None = None
     ) -> dict[str, dict[str, float]]:
         selected = select_splits(self.evaluation_dataloaders, splits)
-        return {
-            part: self._inference_part(part, self.evaluation_dataloaders[part])
-            for part in selected
-        }
+        results = {}
+        step = 0
+        for part in selected:
+            dataloader = self.evaluation_dataloaders[part]
+            results[part], step = self._inference_part(part, dataloader, step)
+        return results
 
     def prepare_batch(self, batch: Batch) -> Batch:
         """Apply the configured device placement and inference transforms."""
@@ -416,20 +425,29 @@ class BaseInferencer(ABC):
         """Return the count of exported samples from this processed batch."""
         raise NotImplementedError("Override _prediction_count to export predictions")
 
+    def _finish_export(self, part: str, sample_count: int) -> None:
+        """Finalize a partition after all batches were exported successfully."""
+
     def _inference_part(
-        self, part: str, dataloader: DataLoader[Batch]
-    ) -> dict[str, float]:
-        """Evaluate one partition and return its metric snapshot."""
+        self, part: str, dataloader: DataLoader[Batch], previous_step: int
+    ) -> tuple[dict[str, float], int]:
+        """Evaluate one partition and return its metrics and reporting step."""
         with run_stage(
             self.logger, "inference", split=part, batches=len(dataloader)
         ) as outcome:
+            if len(dataloader) == 0:
+                raise ValueError(f"Inference split {part!r} contains no batches")
             self.model.eval()
             self.evaluation_metrics.reset()
 
             if self.save_path is not None:
-                (self.save_path / part).mkdir(exist_ok=True, parents=True)
+                destination = self.save_path / part
+                if Path(part).name != part or part == ".." or destination.is_symlink():
+                    raise ValueError(f"Invalid prediction output partition: {part!r}")
+                destination.mkdir(exist_ok=True, parents=True)
 
             sample_offset = 0
+            processed_batches = 0
             with torch.no_grad():
                 for batch_idx, batch in tqdm(
                     enumerate(dataloader),
@@ -444,12 +462,20 @@ class BaseInferencer(ABC):
                         metrics=self.evaluation_metrics,
                         sample_offset=sample_offset,
                     )
+                    processed_batches += 1
                     if self.save_path is not None:
                         sample_offset += self._prediction_count(batch)
 
+            if processed_batches == 0:
+                raise ValueError(f"Inference split {part!r} contains no batches")
+            step = previous_step + processed_batches
             snapshot = self.evaluation_metrics.result()
+            if self.save_path is not None:
+                self._finish_export(part, sample_offset)
             if self.writer is not None:
-                self.writer.set_step(len(dataloader), part)
+                self.writer.set_step(step, part)
                 self.writer.add_scalars(snapshot)
-            outcome.update(exported=sample_offset, metrics=len(snapshot))
-            return snapshot
+            outcome.update(
+                batches=processed_batches, exported=sample_offset, metrics=len(snapshot)
+            )
+            return snapshot, step

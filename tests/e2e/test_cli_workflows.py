@@ -156,6 +156,36 @@ input:
             self.run_cli("main.py", "custom", "--config-name=custom"), {"sum": 12.0}
         )
 
+    def test_main_and_inference_use_configured_task_factories(self) -> None:
+        preset = compose("tuning")
+        metrics = self.run_cli(
+            "main.py",
+            "custom-task",
+            *preset.base_overrides,
+            "writer.run_name=custom-task",
+            "trainer.factory={_target_:tests.support.ConfiguredTrainer}",
+            "trainer.monitor=max val_custom",
+            "inferencer.factory={_target_:tests.support.ConfiguredInferencer}",
+        )
+        self.assertEqual(metrics["val_custom"], 2.0)
+        self.assertEqual(
+            self.checkpoint(self.cli / "saved/custom-task/model_best.pth")[
+                "monitor_best"
+            ],
+            1.0,
+        )
+        inference = self.run_cli(
+            "inference.py",
+            "custom-task-inference",
+            "inferencer.device=cpu",
+            "inferencer.save_path=null",
+            "inferencer.splits=[test]",
+            "inferencer.from_pretrained=saved/custom-task/model_best.pth",
+            "inferencer.factory={_target_:tests.support.ConfiguredInferencer}",
+            "dataloader.num_workers=0",
+        )
+        self.assertEqual(inference["test_custom"], 2.0)
+
     @unittest.skipUnless(find_spec("optuna"), "requires the tuning extra")
     def test_main_runs_the_bundled_study(self) -> None:
         self.assertEqual(
@@ -240,7 +270,7 @@ writers:
         ]
         self.assertCountEqual(local_records, remote_records)
 
-        log_dir = self.cli / "mlflow-evaluation"
+        log_dir = directory
         scores = self.run_cli(
             "inference.py",
             "mlflow-inference",
@@ -253,7 +283,8 @@ writers:
             f"inferencer.log_dir={log_dir}",
             f"inferencer.from_pretrained={directory / 'checkpoint-epoch2.pth'}",
         )
-        evaluation_id = read_json(log_dir / "mlflow-run.json")["run_id"]
+        evaluation_id = read_json(log_dir / "mlflow-inference-run.json")["run_id"]
+        self.assertEqual(read_json(directory / "mlflow-run.json")["run_id"], run_id)
         self.assertNotEqual(evaluation_id, run_id)
         self.assertEqual(client.get_run(evaluation_id).info.status, "FINISHED")
         self.assertEqual(

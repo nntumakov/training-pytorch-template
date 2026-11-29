@@ -34,6 +34,14 @@ Keep base classes and their contracts in the component package's `abstract.py` m
 
 Pass `train_metrics` and `evaluation_metrics` when constructing a `Trainer` with custom trackers. `Inferencer` accepts `evaluation_metrics`. Register any reported losses and the training gradient norm in the corresponding tracker. Each validation or inference partition starts with a tracker reset.
 
+Configure `trainer.factory` or `inferencer.factory` as a Hydra target. For
+example, set `'trainer.factory={_target_:my_project.CustomTrainer}'` on the CLI.
+The target receives the runtime constructor arguments supplied to the bundled
+class. Python callers can pass `trainer_factory` and `inferencer_factory` to
+`TrainExperiment` and `inferencer_factory` to `evaluate()`. A custom trainer
+that can safely recover from an OOM before optimizer updates can signal
+`RecoverableBatchOOM` when `skip_oom` is enabled.
+
 For a custom training loop step, implement `BaseTrainer._process_training_batch`, or override `Trainer.process_batch` to adapt the bundled implementation. Both training and validation use the same step. The training loop expects a scalar `loss` in the returned batch for its progress log. For a custom inference task, subclass `BaseInferencer` and implement `process_batch` to compute outputs and update the supplied tracker. If the task exports predictions, implement `_prediction_count` to tell the loop how many outputs were written in a batch.
 
 `BaseWriter` implements step, phase, throughput, metric names, scalar batches, and media preparation. To write a new adapter, implement `_write_scalars`, `_write_checkpoint`, and `close`. Add the protected media hooks for the payloads the backend supports. Existing custom writers can implement the public methods directly. The W&B and Comet adapters translate the prepared data into SDK calls.

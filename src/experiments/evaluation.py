@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from logging import Logger
 from pathlib import Path
@@ -12,7 +12,7 @@ from src.datasets.utils.core import get_dataloaders
 from src.logger import BaseWriter
 from src.logger.events import run_stage
 from src.logger.runtime import run_logger, writer_diagnostics
-from src.trainer import Inferencer
+from src.trainer import BaseInferencer, Inferencer
 from src.utils.init import set_random_seed
 
 
@@ -30,6 +30,7 @@ def evaluate(
     output_dir: Path | None = None,
     logger: Logger | None = None,
     writer: BaseWriter | None = None,
+    inferencer_factory: Callable[..., BaseInferencer] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Evaluate fitted weights in memory or load the configured checkpoint."""
     with ExitStack() as stack:
@@ -57,7 +58,14 @@ def evaluate(
                 training=False,
                 logger=logger,
             )
-            metrics = Inferencer(
+            if inferencer_factory is None:
+                recipe = config.inferencer.get("factory")
+                inferencer_factory = (
+                    Inferencer
+                    if recipe is None
+                    else instantiate(recipe, _partial_=True)
+                )
+            metrics = inferencer_factory(
                 model=model.to(device),
                 config=config,
                 device=device,

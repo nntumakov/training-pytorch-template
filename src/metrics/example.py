@@ -41,11 +41,16 @@ class ExampleMetric(PartitionMetric):
         Returns:
             metric (float): calculated metric.
         """
-        classes = logits.argmax(dim=-1)
-        return self.metric(classes, labels)
+        return self.metric(*self._metric_inputs(logits, labels))
 
     def update(self, **batch: torch.Tensor) -> None:
-        self.metric.update(batch["logits"].argmax(dim=-1), batch["labels"])
+        self.metric.update(*self._metric_inputs(batch["logits"], batch["labels"]))
+
+    def _metric_inputs(
+        self, logits: torch.Tensor, labels: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        device = self.metric.device
+        return logits.argmax(dim=-1).to(device), labels.to(device)
 
     def compute(self) -> torch.Tensor:
         return self.metric.compute()

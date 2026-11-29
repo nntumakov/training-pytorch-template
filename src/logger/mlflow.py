@@ -58,9 +58,14 @@ class MLflowLogger(BaseWriter):
         self.artifact_location = artifact_location
         self.run_name = run_name
         self.template_run_id = run_id
-        self._resume = (project_config or {}).get("trainer", {}).get(
-            "resume_from"
-        ) is not None
+        config = project_config or {}
+        self._inference = config.get("_template_workflow") == "inference" or (
+            "inferencer" in config and "trainer" not in config
+        )
+        self._resume = (
+            not self._inference
+            and config.get("trainer", {}).get("resume_from") is not None
+        )
         self.tracking_run_id: str | None = None
         self._status = "FINISHED"
         self._closed = False
@@ -76,11 +81,12 @@ class MLflowLogger(BaseWriter):
         from mlflow.exceptions import MlflowException
 
         directory.mkdir(parents=True, exist_ok=True)
-        association = directory / "mlflow-run.json"
+        namespace = "mlflow-inference" if self._inference else "mlflow"
+        association = directory / f"{namespace}-run.json"
         scoped_key = hashlib.sha256(
             f"{self._destination}:{self.experiment_name}".encode()
         ).hexdigest()
-        scoped = directory / "mlflow-runs" / f"{scoped_key}.json"
+        scoped = directory / f"{namespace}-runs" / f"{scoped_key}.json"
         saved = read_json(association) if association.is_file() else None
         if saved is not None and (
             saved["destination"] != self._destination
@@ -97,6 +103,12 @@ class MLflowLogger(BaseWriter):
             saved = read_json(scoped)
         if self._resume and saved is not None:
             run_id = saved["run_id"]
+            if self.template_run_id is not None:
+                saved_run = self.client.get_run(run_id)
+                if saved_run.data.tags.get("template.run_id") != self.template_run_id:
+                    raise ValueError(
+                        "MLflow association belongs to a different template run"
+                    )
             self.client.update_run(run_id, status="RUNNING")
             self.tracking_run_id = run_id
             return

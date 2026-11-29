@@ -13,11 +13,58 @@ from torch.utils.data import DataLoader
 from src.experiments.training import _monitor, _train
 from src.trainer import Trainer
 from src.trainer.checkpoint import load_weights, write_checkpoint
-from src.utils.init import saving_init
+from src.utils.init import saving_init, training_output
 from tests.support import IndexedExamples
 
 
 class CheckpointTest(unittest.TestCase):
+    def test_override_requires_an_owned_directory_and_contained_name(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in (".", "..", str(root / "outside")):
+                with (
+                    self.subTest(name=name),
+                    self.assertRaisesRegex(ValueError, "within"),
+                ):
+                    training_output(root / "saved", name)
+            run = root / "unrelated"
+            run.mkdir()
+            sentinel = run / "keep.txt"
+            sentinel.write_text("keep")
+            config = OmegaConf.create(
+                {"trainer": {"override": True}, "writer": {"id_length": 8}}
+            )
+            with self.assertRaisesRegex(ValueError, "unrecognized training directory"):
+                saving_init(run, config)
+            self.assertEqual(sentinel.read_text(), "keep")
+            owned = root / "owned"
+            saving_init(owned, config)
+            original_id = config.writer.run_id
+            (owned / "old.txt").touch()
+            saving_init(owned, config)
+            self.assertNotEqual(config.writer.run_id, original_id)
+            self.assertFalse((owned / "old.txt").exists())
+
+    def test_foreign_resume_paths_preserve_existing_snapshot(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "run"
+            config = OmegaConf.create(
+                {"trainer": {"resume_from": None}, "writer": {"id_length": 8}}
+            )
+            saving_init(run, config)
+            original = (run / "config.yaml").read_bytes()
+            foreign = root / "checkpoint.pth"
+            foreign.touch()
+            (run / "link.pth").symlink_to(foreign)
+            for path in (str(foreign), "../checkpoint.pth", "link.pth"):
+                with self.subTest(path=path):
+                    config.trainer.resume_from = path
+                    with self.assertRaisesRegex(ValueError, "inside the training run"):
+                        saving_init(run, config)
+                    self.assertEqual((run / "config.yaml").read_bytes(), original)
+                    self.assertFalse(list(run.glob("resume-*")))
+
     def test_resume_preserves_original_snapshot_and_run_id(self) -> None:
         with TemporaryDirectory() as directory:
             run = Path(directory) / "run"

@@ -34,6 +34,34 @@ class MLflowDependencyTest(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("mlflow"), "requires the mlflow extra")
 class MLflowIntegrationTest(unittest.TestCase):
+    def test_inference_and_resume_keep_training_association_ownership(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tracking = {
+                "tracking_uri": f"sqlite:///{root / 'tracking.db'}",
+                "artifact_location": (root / "artifacts").as_uri(),
+            }
+            logger = Logger(__name__, INFO)
+            output = root / "shared"
+            training = MLflowLogger(logger, {"trainer": {}}, run_id="owner", **tracking)
+            with writer_session(training, logger, output):
+                pass
+            inference = MLflowLogger(logger, {"inferencer": {}}, **tracking)
+            with writer_session(inference, logger, output):
+                pass
+            self.assertNotEqual(inference.tracking_run_id, training.tracking_run_id)
+            self.assertEqual(
+                read_json(output / "mlflow-inference-run.json")["run_id"],
+                inference.tracking_run_id,
+            )
+            resumed_config = {"trainer": {"resume_from": "checkpoint.pth"}}
+            resumed = MLflowLogger(logger, resumed_config, run_id="owner", **tracking)
+            with writer_session(resumed, logger, output):
+                self.assertEqual(resumed.tracking_run_id, training.tracking_run_id)
+            foreign = MLflowLogger(logger, resumed_config, run_id="other", **tracking)
+            with self.assertRaisesRegex(ValueError, "different template run"):
+                foreign.bind_output(output)
+
     def test_composed_tracking_experiments_resume_independently(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)

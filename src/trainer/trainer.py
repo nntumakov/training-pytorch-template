@@ -1,6 +1,8 @@
+import torch
+
 from src.datasets.utils.collate import Batch
 from src.metrics.tracker import BaseMetricTracker
-from src.trainer.abstract import BaseTrainer
+from src.trainer.abstract import BaseTrainer, RecoverableBatchOOM
 
 
 class Trainer(BaseTrainer):
@@ -27,33 +29,42 @@ class Trainer(BaseTrainer):
                 the dataloader (possibly transformed via batch transform),
                 model outputs, and losses.
         """
-        batch = self.prepare_batch(batch)
+        try:
+            batch = self.prepare_batch(batch)
+
+            if self.is_train:
+                self.optimizer.zero_grad()
+
+            outputs = self.model(**batch)
+            batch.update(outputs)
+
+            all_losses = self.criterion(**batch)
+            batch.update(all_losses)
+            weight_key = self.cfg_trainer.get("loss_weight_key")
+            labels = batch.get("labels")
+            loss_weight = labels.shape[0] if labels is not None and labels.ndim else 1
+            if weight_key is not None:
+                weight = batch.get(weight_key)
+                if weight is None or weight.numel() != 1:
+                    raise ValueError(
+                        f"Loss weight field {weight_key!r} must be a scalar"
+                    )
+                count = weight.item()
+                if type(count) is not int or count < 1:
+                    raise ValueError(
+                        f"Loss weight field {weight_key!r} must be a positive integer"
+                    )
+                loss_weight = count
+
+            if self.is_train:
+                batch["loss"].backward()
+                self._clip_grad_norm()
+        except torch.cuda.OutOfMemoryError as error:
+            if not self.is_train or not self.skip_oom:
+                raise
+            raise RecoverableBatchOOM(str(error)) from error
 
         if self.is_train:
-            self.optimizer.zero_grad()
-
-        outputs = self.model(**batch)
-        batch.update(outputs)
-
-        all_losses = self.criterion(**batch)
-        batch.update(all_losses)
-        weight_key = self.cfg_trainer.get("loss_weight_key")
-        labels = batch.get("labels")
-        loss_weight = labels.shape[0] if labels is not None and labels.ndim else 1
-        if weight_key is not None:
-            weight = batch.get(weight_key)
-            if weight is None or weight.numel() != 1:
-                raise ValueError(f"Loss weight field {weight_key!r} must be a scalar")
-            count = weight.item()
-            if type(count) is not int or count < 1:
-                raise ValueError(
-                    f"Loss weight field {weight_key!r} must be a positive integer"
-                )
-            loss_weight = count
-
-        if self.is_train:
-            batch["loss"].backward()
-            self._clip_grad_norm()
             self.optimizer.step()
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()

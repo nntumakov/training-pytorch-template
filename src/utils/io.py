@@ -1,10 +1,31 @@
 import json
 from collections import OrderedDict
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from filelock import FileLock, Timeout
+
 ROOT_PATH = Path(__file__).absolute().resolve().parent.parent.parent
+
+
+@contextmanager
+def directory_lock(
+    directory: Path, *, blocking: bool = True
+) -> Generator[None, None, None]:
+    """Hold the directory's sibling lock for the lifetime of the context."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(directory.with_name(f".{directory.name}.lock"))
+    try:
+        lock.acquire(timeout=-1 if blocking else 0)
+    except Timeout as error:
+        raise ValueError(f"Directory is already in use: {directory}") from error
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def read_json(fname: str | Path) -> Any:

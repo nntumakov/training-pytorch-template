@@ -8,10 +8,24 @@ import numpy as np
 import torch
 
 from src.logger import BaseWriter, CometMLWriter, WandBWriter
+from src.logger.runtime import writer_session
 from tests.support import RecordingWriter
 
 
 class WriterTest(unittest.TestCase):
+    def test_wandb_reports_failed_and_interrupted_sessions(self) -> None:
+        logger = getLogger(__name__)
+        for exception, exit_code in ((ValueError, 1), (KeyboardInterrupt, 130)):
+            with self.subTest(exception=exception):
+                sdk = Mock()
+                with patch.dict(sys.modules, {"wandb": sdk}):
+                    writer = WandBWriter(logger, {}, "test", mode="offline")
+                with self.assertRaises(exception), writer_session(writer, logger):
+                    raise exception()
+                sdk.init.return_value.finish.assert_called_once_with(
+                    exit_code=exit_code
+                )
+
     def test_builtin_writers_share_phase_timing_and_media_preparation(self) -> None:
         logger = getLogger(__name__)
         wandb, comet = Mock(), Mock()
@@ -144,6 +158,10 @@ class WriterTest(unittest.TestCase):
                         "test",
                         run_id="existing-id",
                         mode=mode,
+                        log_code=False,
+                        log_graph=True,
+                        auto_param_logging=False,
+                        auto_metric_logging=True,
                     )
                 constructor = getattr(sdk, name)
                 self.assertEqual(constructor.call_count, 1)
@@ -151,6 +169,10 @@ class WriterTest(unittest.TestCase):
                 self.assertEqual(
                     constructor.call_args.kwargs["experiment_key"], "existing-id"
                 )
+                self.assertFalse(constructor.call_args.kwargs["log_code"])
+                self.assertTrue(constructor.call_args.kwargs["log_graph"])
+                self.assertFalse(constructor.call_args.kwargs["auto_param_logging"])
+                self.assertTrue(constructor.call_args.kwargs["auto_metric_logging"])
                 self.assertEqual(sdk.login.call_count, int(mode == "online"))
                 writer.close()
                 constructor.return_value.end.assert_called_once_with()

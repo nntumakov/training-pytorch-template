@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 import torch
 from omegaconf import OmegaConf
@@ -12,7 +13,7 @@ from src.datasets.utils.collate import Batch
 from src.metrics import ExampleMetric
 from src.metrics.tracker import BaseMetricTracker, MetricTracker
 from src.trainer import BaseInferencer, Inferencer
-from tests.support import IndexedExamples
+from tests.support import IndexedExamples, RecordingWriter
 
 
 class IdentityClassifier(nn.Module):
@@ -36,6 +37,53 @@ class KnownPredictions(Dataset[dict[str, Tensor]]):
 
 
 class InferenceExportTest(unittest.TestCase):
+    def test_repeated_export_prunes_only_surplus_numbered_predictions(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = RecordingWriter()
+            long = DataLoader(KnownPredictions([0, 1, 0], [0, 1, 0]), batch_size=1)
+            short = DataLoader(KnownPredictions([1], [1]), batch_size=1)
+            empty = DataLoader(KnownPredictions([], []), batch_size=1)
+            runner = Inferencer(
+                model=IdentityClassifier(),
+                config=OmegaConf.create(
+                    {"inferencer": {"device_tensors": ["data_object", "labels"]}}
+                ),
+                device="cpu",
+                dataloaders={"val": long, "test": short, "empty": empty},
+                writer=writer,
+                save_path=root,
+                skip_model_load=True,
+            )
+            runner.run_inference(("val", "test"))
+            self.assertEqual(writer.steps, [(3, "val"), (4, "test")])
+            (root / "val" / "notes.txt").touch()
+            runner.evaluation_dataloaders["val"] = short
+            runner.run_inference(("val",))
+            self.assertEqual(
+                {path.name for path in (root / "val").iterdir()},
+                {"notes.txt", "output_0.pth"},
+            )
+            self.assertTrue((root / "test" / "output_0.pth").is_file())
+            with self.assertRaisesRegex(
+                ValueError, "Inference split 'empty' contains no batches"
+            ):
+                runner.run_inference(("empty",))
+            self.assertFalse((root / "empty").exists())
+
+    def test_metric_moves_predictions_and_targets_to_the_metric_device(self) -> None:
+        backend = Mock(device=torch.device("meta"))
+        backend.to.return_value = backend
+        metric = ExampleMetric(backend, "meta")
+        batch = {"logits": torch.tensor([[1.0, 0.0]]), "labels": torch.tensor([0])}
+        metric(**batch)
+        metric.update(**batch)
+        for call in (backend.call_args, backend.update.call_args):
+            self.assertEqual(
+                [value.device for value in call.args],
+                [torch.device("meta"), torch.device("meta")],
+            )
+
     def test_custom_inferencer_exports_without_classification_fields(self) -> None:
         class Signals(Dataset[Batch]):
             def __len__(self) -> int:

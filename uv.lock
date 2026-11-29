@@ -2731,6 +2731,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "comet-ml" },
+    { name = "filelock", version = "4.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "filelock", version = "4.2.12", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "hydra-core" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -2768,6 +2770,7 @@ tuning = [
 requires-dist = [
     { name = "alembic", marker = "extra == 'mlflow'" },
     { name = "comet-ml" },
+    { name = "filelock" },
     { name = "hydra-core" },
     { name = "matplotlib" },
     { name = "mlflow-skinny", marker = "extra == 'mlflow'", specifier = ">=3.5,<4" },

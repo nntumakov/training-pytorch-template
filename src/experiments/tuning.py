@@ -212,8 +212,8 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
                                 "study": directory.name,
                             },
                         )
-                        result = experiment.run()
-                        score = experiment.selection_score
+                        result = experiment.fit()
+                        score = result.selection_score
                         if score is None or not isfinite(score):
                             raise ValueError(
                                 f"Missing or non-finite validation score: {key}"
@@ -244,7 +244,7 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
                     trial.params,
                     score,
                     "complete",
-                    experiment.checkpoint if self.output_dir is not None else None,
+                    result.checkpoint if self.output_dir is not None else None,
                 )
                 if study.best_trial.number == trial.number:
                     self.winner = record

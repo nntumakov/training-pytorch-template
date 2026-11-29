@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -7,7 +8,8 @@ from torch import Tensor, nn
 from torch.utils.data import Dataset
 
 from src.logger import BaseWriter
-from src.metrics import PartitionMetric
+from src.metrics import BaseMetric, PartitionMetric
+from src.trainer import Inferencer, Trainer
 from src.utils.io import ROOT_PATH
 
 
@@ -114,6 +116,24 @@ class ObservationCount(PartitionMetric):
 
     def reset(self) -> None:
         self.count = 0
+
+
+class CriterionValue(BaseMetric):
+    def __call__(self, loss: Tensor, **batch: Tensor) -> Tensor:
+        return loss
+
+
+class ConfiguredTrainer(Trainer):
+    def validate(self, epoch: int) -> dict[str, float]:
+        return {**super().validate(epoch), "val_custom": 1.0}
+
+
+class ConfiguredInferencer(Inferencer):
+    def run_inference(
+        self, splits: Sequence[str] | None = None
+    ) -> dict[str, dict[str, float]]:
+        metrics = super().run_inference(splits)
+        return {name: {**scores, "custom": 2.0} for name, scores in metrics.items()}
 
 
 def recipe(**overrides: str) -> DictConfig:

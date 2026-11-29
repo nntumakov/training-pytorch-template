@@ -12,8 +12,10 @@ from omegaconf import OmegaConf
 from src.datasets.utils.collate import Batch
 from src.experiments import TrainExperiment
 from src.experiments.evaluation import evaluate
+from src.metrics.tracker import MetricTracker
 from src.model import BaselineModel
 from src.trainer import Trainer
+from src.utils.io import directory_lock
 from tests.support import PlainClassifier, RecordingWriter, recipe
 
 
@@ -99,6 +101,62 @@ class ComponentWiringTest(unittest.TestCase):
     def test_existing_config_selects_the_baseline_model(self) -> None:
         result = TrainExperiment(recipe(), output_dir=self.root / "baseline").run()
         self.assertIsInstance(result.model, BaselineModel)
+
+    def test_hydra_can_select_task_loops(self) -> None:
+        config = recipe(
+            **{
+                "trainer.factory": "{_target_:tests.support.ConfiguredTrainer}",
+                "trainer.monitor": "'max val_custom'",
+                "inferencer.factory": "{_target_:tests.support.ConfiguredInferencer}",
+            }
+        )
+        experiment = TrainExperiment(config, output_dir=self.root / "configured")
+        result = experiment.run()
+        self.assertEqual(experiment.selection_score, 1.0)
+        self.assertEqual(result.metrics["val_custom"], 2.0)
+
+    def test_competing_training_cannot_claim_an_active_directory(self) -> None:
+        directory = self.root / "claimed"
+        with directory_lock(directory):
+            with self.assertRaisesRegex(ValueError, "Directory is already in use"):
+                TrainExperiment(recipe(), output_dir=directory).fit()
+            self.assertFalse(directory.exists())
+        result = TrainExperiment(recipe(), output_dir=directory).fit()
+        self.assertTrue(result.checkpoint.is_file())
+
+    def test_oom_skip_precedes_optimizer_and_metric_updates(self) -> None:
+        config = recipe(**{"trainer.skip_oom": "true", "trainer.epoch_len": "2"})
+        original = BaselineModel.forward
+        failed = False
+
+        def forward(model: BaselineModel, **batch: Any) -> dict[str, torch.Tensor]:
+            nonlocal failed
+            if model.training and not failed:
+                failed = True
+                raise torch.cuda.OutOfMemoryError("forward OOM")
+            return original(model, **batch)
+
+        skipped = self.root / "skip-oom"
+        with patch.object(BaselineModel, "forward", new=forward):
+            fit = TrainExperiment(config, output_dir=skipped).fit()
+        checkpoint = torch.load(fit.checkpoint, weights_only=False)
+        self.assertEqual(checkpoint["lr_scheduler"]["last_epoch"], 1)
+        for state in checkpoint["optimizer"]["state"].values():
+            self.assertEqual(state["step"].item(), 1)
+        self.assertIn("batch.skipped", (skipped / "info.log").read_text())
+
+        rejected = self.root / "failed-oom"
+        with (
+            patch.object(
+                MetricTracker,
+                "update_batch",
+                side_effect=torch.cuda.OutOfMemoryError("metric OOM"),
+            ),
+            self.assertRaisesRegex(torch.cuda.OutOfMemoryError, "metric OOM"),
+        ):
+            TrainExperiment(config, output_dir=rejected).fit()
+        self.assertNotIn("batch.skipped", (rejected / "info.log").read_text())
+        self.assertFalse(list(rejected.glob("*.pth")))
 
     def test_writer_gets_private_metadata_and_closes_after_evaluation(
         self,
@@ -195,11 +253,10 @@ class ComponentWiringTest(unittest.TestCase):
                 batches.append((batch_idx, mode, batch))
 
         directory = self.root / "weighted"
-        experiment = TrainExperiment(config, output_dir=directory)
-        with (
-            acquired_writers() as acquired,
-            patch("src.experiments.training.Trainer", CustomTrainer),
-        ):
+        experiment = TrainExperiment(
+            config, output_dir=directory, trainer_factory=CustomTrainer
+        )
+        with acquired_writers() as acquired:
             result = experiment.run()
         self.assertAlmostEqual(experiment.selection_score or 0, 5 / 3)
         writer = acquired[0]

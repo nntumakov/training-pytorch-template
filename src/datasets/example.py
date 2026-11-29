@@ -5,7 +5,7 @@ import torch
 from tqdm.auto import tqdm
 
 from src.datasets.abstract import BaseDataset, DatasetRecord
-from src.utils.io import ROOT_PATH, read_json, write_json
+from src.utils.io import ROOT_PATH, directory_lock, read_json, write_json
 
 
 class ExampleDataset(BaseDataset):
@@ -35,10 +35,11 @@ class ExampleDataset(BaseDataset):
         """
         index_path = ROOT_PATH / "data" / "example" / name / "index.json"
 
-        if index_path.exists():
-            index = cast(list[DatasetRecord], read_json(index_path))
-        else:
-            index = self._create_index(input_length, n_classes, dataset_length, name)
+        if not index_path.is_file():
+            with directory_lock(index_path.parent):
+                if not index_path.is_file():
+                    self._create_index(input_length, n_classes, dataset_length, name)
+        index = cast(list[DatasetRecord], read_json(index_path))
 
         super().__init__(index, *args, **kwargs)
 
@@ -79,6 +80,6 @@ class ExampleDataset(BaseDataset):
 
             index.append({"path": str(example_path), "label": example_label})
 
-        write_json(index, str(data_path / "index.json"))
+        write_json(index, data_path / "index.json", atomic=True)
 
         return index

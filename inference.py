@@ -37,9 +37,10 @@ def main(config: DictConfig) -> None:
                 )
                 directory.mkdir(parents=True, exist_ok=True)
                 resources.enter_context(run_file(logger, directory))
-                writer = instantiate(
-                    recipe, logger, OmegaConf.to_container(config, resolve=True)
-                )
+                metadata = OmegaConf.to_container(config, resolve=True)
+                assert isinstance(metadata, dict)
+                metadata["_template_workflow"] = "inference"
+                writer = instantiate(recipe, logger, metadata)
                 resources.enter_context(writer_session(writer, logger, directory))
         metrics = evaluate(config, output_dir=output, logger=logger, writer=writer)
     print_metrics(flatten_metrics(metrics))

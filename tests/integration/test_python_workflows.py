@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from copy import deepcopy
 from importlib.util import find_spec
@@ -16,9 +17,9 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import nn
 
 from src.experiments import (
-    ExperimentResult,
     OptunaExperiment,
     TrainExperiment,
+    TrainingResult,
 )
 from src.experiments.evaluation import evaluate
 from src.trainer import Trainer
@@ -27,6 +28,57 @@ from tests.support import RecordingWriter
 
 
 class ExperimentWorkflowTest(unittest.TestCase):
+    def test_resolved_optimizer_value_is_compared_across_invocations(self) -> None:
+        training = self.training_recipe()
+        training.optimizer.lr = "${oc.decode:${oc.env:TEMPLATE_TEST_LR}}"
+        root = self.data_root / "resolved-resume"
+        with patch.dict(os.environ, {"TEMPLATE_TEST_LR": "0.007"}):
+            TrainExperiment(training, output_dir=root).fit()
+        first = torch.load(root / "checkpoint-epoch1.pth", weights_only=False)
+        self.assertEqual(first["resolved_settings"]["optimizer"]["lr"], 0.007)
+        training.trainer.resume_from = "checkpoint-epoch1.pth"
+        training.trainer.n_epochs = 2
+        with patch.dict(os.environ, {"TEMPLATE_TEST_LR": "0.01"}):
+            TrainExperiment(training, output_dir=root).fit()
+        second = torch.load(root / "checkpoint-epoch2.pth", weights_only=False)
+        self.assertAlmostEqual(second["optimizer"]["param_groups"][0]["lr"], 0.009)
+        self.assertEqual(second["lr_scheduler"]["last_epoch"], 1)
+
+    def test_resume_rejects_a_checkpoint_copied_from_another_run(self) -> None:
+        training = self.training_recipe()
+        first = TrainExperiment(training, output_dir=self.data_root / "source").fit()
+        destination = self.data_root / "destination"
+        TrainExperiment(training, output_dir=destination).fit()
+        checkpoint = destination / "foreign.pth"
+        checkpoint.write_bytes(first.checkpoint.read_bytes())
+        training.trainer.resume_from = checkpoint.name
+        with self.assertRaisesRegex(ValueError, "different training run"):
+            TrainExperiment(training, output_dir=destination).fit()
+
+    @unittest.skipUnless(find_spec("optuna"), "requires the tuning extra")
+    def test_study_can_select_with_a_criterion_dependent_metric(self) -> None:
+        training = self.training_recipe()
+        training.metrics.inference = [
+            {"_target_": "tests.support.CriterionValue", "name": "criterion_value"}
+        ]
+        study = OptunaExperiment(
+            training,
+            self.evaluation_recipe(),
+            space={},
+            metric="criterion_value",
+            direction="minimize",
+            n_trials=2,
+            final_splits=("test",),
+            output_dir=self.data_root / "criterion-study",
+        )
+        with patch("src.experiments.tuning.evaluate", wraps=evaluate) as final:
+            result = study.run()
+        final.assert_called_once()
+        self.assertEqual(
+            [trial.status for trial in study.trials], ["complete", "complete"]
+        )
+        self.assertIn("test_MulticlassAccuracy", result.metrics)
+
     @unittest.skipUnless(find_spec("optuna"), "requires the tuning extra")
     def test_persistent_study_keeps_journal_when_metric_reporting_fails(self) -> None:
         with TemporaryDirectory() as directory:
@@ -42,15 +94,15 @@ class ExperimentWorkflowTest(unittest.TestCase):
                 study_writer_factory=RecordingWriter,
             )
 
-            def run_candidate(
-                candidate: TrainExperiment,
-            ) -> ExperimentResult[nn.Module]:
-                candidate.selection_score = 0.5
-                return ExperimentResult(nn.Linear(1, 1), {})
+            def run_candidate(candidate: TrainExperiment) -> TrainingResult:
+                assert candidate.output_dir is not None
+                return TrainingResult(
+                    nn.Linear(1, 1), candidate.output_dir / "fit.pth", 0.5
+                )
 
             with (
                 patch.object(
-                    TrainExperiment, "run", autospec=True, side_effect=run_candidate
+                    TrainExperiment, "fit", autospec=True, side_effect=run_candidate
                 ),
                 patch.object(
                     RecordingWriter,
@@ -98,6 +150,7 @@ class ExperimentWorkflowTest(unittest.TestCase):
                 [record["validation"]["val_MulticlassAccuracy"] for record in history],
                 [0.8, 0.7, 0.6],
             )
+            self.assertEqual((root / "model_best.pth").read_bytes(), best.read_bytes())
             state = torch.load(best, weights_only=False)["state_dict"]
             for name, value in result.model.state_dict().items():
                 torch.testing.assert_close(value, state[name])
@@ -269,7 +322,7 @@ class ExperimentWorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 evaluate(config, model=model, splits=splits)
         instantiate(config.datasets.test)
-        with patch("src.trainer.inferencer.torch.save") as save:
+        with patch("src.trainer.inferencer.write_checkpoint") as save:
             self.assertEqual(
                 set(evaluate(config, model=model, splits=("test",))), {"test"}
             )
@@ -360,16 +413,18 @@ class ExperimentWorkflowTest(unittest.TestCase):
                 )
             )
 
-            def run_trial(trial: TrainExperiment) -> ExperimentResult[nn.Module]:
+            def run_trial(trial: TrainExperiment) -> TrainingResult:
                 outcome = next(scores)
                 if isinstance(outcome, BaseException):
                     raise outcome
-                trial.selection_score = outcome
-                return ExperimentResult(nn.Linear(1, 1), {})
+                assert trial.output_dir is not None
+                return TrainingResult(
+                    nn.Linear(1, 1), trial.output_dir / "fit.pth", outcome
+                )
 
             with (
                 patch.object(
-                    TrainExperiment, "run", autospec=True, side_effect=run_trial
+                    TrainExperiment, "fit", autospec=True, side_effect=run_trial
                 ),
                 self.assertRaises(KeyboardInterrupt),
             ):
@@ -430,7 +485,7 @@ class ExperimentWorkflowTest(unittest.TestCase):
                     self.training_recipe(), self.evaluation_recipe(), **settings
                 )
                 with (
-                    patch.object(TrainExperiment, "run") as fit,
+                    patch.object(TrainExperiment, "fit") as fit,
                     patch("src.experiments.tuning.evaluate") as final,
                     self.assertRaisesRegex(ValueError, message),
                 ):

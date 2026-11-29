@@ -94,7 +94,36 @@ def resume_config(save_dir: Path) -> str:
     """
     saved_config = OmegaConf.load(save_dir / "config.yaml")
     run_id = saved_config.writer.run_id
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError(f"Invalid training run ID in {save_dir / 'config.yaml'}")
     return run_id
+
+
+def training_output(root: Path, name: str) -> Path:
+    """Resolve a relative training run name within its configured root."""
+    relative = Path(name)
+    root = root.resolve()
+    destination = (root / relative).resolve()
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or destination == root
+        or not destination.is_relative_to(root)
+    ):
+        raise ValueError(f"writer.run_name must name a directory within {root}")
+    return destination
+
+
+def resume_checkpoint(save_dir: Path, name: str | Path) -> Path:
+    """Resolve a completed checkpoint owned by the current run directory."""
+    checkpoint = (save_dir / name).resolve()
+    if not checkpoint.is_relative_to(save_dir.resolve()):
+        raise ValueError(
+            "trainer.resume_from must point inside the training run directory"
+        )
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+    return checkpoint
 
 
 def saving_init(save_dir: Path, config: DictConfig) -> None:
@@ -106,28 +135,32 @@ def saving_init(save_dir: Path, config: DictConfig) -> None:
             logs, checkpoints, config, etc.
         config (DictConfig): hydra config for the current experiment.
     """
-    run_id = None
-    snapshot_dir = save_dir
-
-    if save_dir.exists():
-        if (resume_from := config.trainer.get("resume_from")) is not None:
-            if not (save_dir / resume_from).is_file():
-                raise FileNotFoundError(save_dir / resume_from)
-            run_id = resume_config(save_dir)
-            snapshot_dir = Path(mkdtemp(prefix="resume-", dir=save_dir))
-        elif config.trainer.override:
-            shutil.rmtree(str(save_dir))
-        elif not config.trainer.override:
+    save_dir = save_dir.resolve()
+    if ROOT_PATH.resolve().is_relative_to(save_dir):
+        raise ValueError(f"Training directory cannot contain the project: {save_dir}")
+    if (resume_from := config.trainer.get("resume_from")) is not None:
+        resume_checkpoint(save_dir, resume_from)
+        run_id = resume_config(save_dir)
+        snapshot_dir = Path(mkdtemp(prefix="resume-", dir=save_dir))
+    else:
+        if config.trainer.get("override", False) and save_dir.exists():
+            if not all(
+                (save_dir / file).is_file() and not (save_dir / file).is_symlink()
+                for file in ("config.yaml", "git_commit.txt", "git_diff.patch")
+            ):
+                raise ValueError(
+                    f"Cannot replace an unrecognized training directory: {save_dir}"
+                )
+            resume_config(save_dir)
+            shutil.rmtree(save_dir)
+        try:
+            save_dir.mkdir(parents=True)
+        except FileExistsError as error:
             raise ValueError(
                 "Save directory exists. Change the name or set override=True"
-            )
-    elif config.trainer.get("resume_from") is not None:
-        raise FileNotFoundError(save_dir)
-
-    save_dir.mkdir(exist_ok=True, parents=True)
-
-    if run_id is None:
+            ) from error
         run_id = generate_id(length=config.writer.id_length)
+        snapshot_dir = save_dir
 
     OmegaConf.set_struct(config, False)
     config.writer.run_id = run_id
@@ -149,7 +182,9 @@ def setup_saving_and_logging(config: DictConfig) -> logging.Logger:
     Returns:
         logger (Logger): logger that logs output.
     """
-    save_dir = ROOT_PATH / config.trainer.save_dir / config.writer.run_name
+    save_dir = training_output(
+        ROOT_PATH / config.trainer.save_dir, config.writer.run_name
+    )
     saving_init(save_dir, config)
 
     if config.trainer.get("resume_from") is not None:

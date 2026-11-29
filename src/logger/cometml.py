@@ -51,13 +51,25 @@ class CometMLWriter(BaseWriter):
             comet_ml.login()
 
         self.run_id = run_id
-        if project_config.get("trainer", {}).get("resume_from") is not None:
+        capture = {
+            key: kwargs.get(key, False)
+            for key in (
+                "log_code",
+                "log_graph",
+                "auto_metric_logging",
+                "auto_param_logging",
+            )
+        }
+        if (
+            project_config.get("_template_workflow") != "inference"
+            and project_config.get("trainer", {}).get("resume_from") is not None
+        ):
             resume_class = (
                 comet_ml.ExistingOfflineExperiment
                 if offline
                 else comet_ml.ExistingExperiment
             )
-            self.exp = resume_class(experiment_key=self.run_id)
+            self.exp = resume_class(experiment_key=self.run_id, **capture)
         else:
             experiment_class = (
                 comet_ml.OfflineExperiment if offline else comet_ml.Experiment
@@ -66,10 +78,7 @@ class CometMLWriter(BaseWriter):
                 project_name=project_name,
                 workspace=workspace,
                 experiment_key=self.run_id,
-                log_code=kwargs.get("log_code", False),
-                log_graph=kwargs.get("log_graph", False),
-                auto_metric_logging=kwargs.get("auto_metric_logging", False),
-                auto_param_logging=kwargs.get("auto_param_logging", False),
+                **capture,
             )
             try:
                 if run_name is not None:

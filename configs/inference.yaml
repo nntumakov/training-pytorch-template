@@ -9,6 +9,7 @@ defaults:
   - override hydra/job_logging: none
   - override hydra/hydra_logging: stderr
 inferencer:
+  factory: null
   device_tensors: ["data_object", "labels"] # which tensors should be on device (ex. GPU)
   device: auto # device name or "auto"
   save_path: "example" # any name here, can be a dataset name

@@ -8,7 +8,10 @@
 to `_evaluate(model) -> Mapping[str, float]`. It returns an
 `ExperimentResult[ModelT]` containing both. Custom experiments choose how to fit
 and evaluate their model and can return any model type. `TrainExperiment`
-controls epochs, model selection, early stopping, and checkpoint policy.
+controls epochs, model selection, early stopping, and checkpoint policy. Its
+`fit()` method returns a `TrainingResult` with the model, selected checkpoint,
+and selection score. Optuna uses this entry point for candidates and runs its
+final evaluator once for the winner.
 `BaseTrainer` is the abstract training and validation loop. It manages
 runtime state for checkpoints. `Trainer` implements the batch step, including
 the loss, backward pass, and optimizer update. `OptunaExperiment` fits fresh
@@ -19,7 +22,8 @@ on the final splits. It retains trial history separately from final metrics.
 standalone checkpoints. It selects partitions, sets eval mode, disables
 gradients, and resets metric state for each partition. `Inferencer` implements
 classification inference and prediction export. Training and inference share
-batch preparation and weight loading.
+batch preparation and weight loading. Standard workflows obtain their task loops
+from `trainer.factory` and `inferencer.factory` when those Hydra targets are set.
 Writer adapters use `BaseWriter` for step and phase, scalar batching, and media
 preparation. They implement the SDK calls and backend lifecycle.
 `LocalLogger` persists metrics and artifacts on disk. `MLflowLogger` uses its
@@ -76,14 +80,14 @@ The baseline uses validation for model selection. The separate inference config 
 
 ## Experiment state
 
-The run directory contains the original composed Hydra config and a Git commit plus working-tree diff. Git does not include untracked files in this diff. Resume writes a new snapshot in the same run directory and retains the original files and run ID. Dataset versions and precise environment details such as CUDA drivers are outside the current snapshot, so capture them when they affect comparison.
+The run directory contains the original composed Hydra config and a Git commit plus working-tree diff. Git does not include untracked files in this diff. A per-directory filesystem lock protects the writer, checkpoints and run metadata for the lifetime of training. Resume writes a new snapshot in the same run directory and retains the original files and run ID. Dataset versions and precise environment details such as CUDA drivers are outside the current snapshot, so capture them when they affect comparison.
 
 Completed training epochs supply loss, metric, learning-rate and gradient-norm
 plots through the writer. Checkpoints carry the recorded series through their own epoch, so resume
 can redraw the history from the checkpoint it loaded. Optuna plots its
 validation objective across trials when study artifacts are saved.
 
-Checkpoints contain model weights, criterion state, optimizer and scheduler states, epoch, monitoring state, and config. Resume restores criterion state when the loss recipe is compatible and the checkpoint contains it. Resume restores the monitoring counter when present and when the saved and requested monitors agree. Earlier checkpoints can omit the counter and criterion state. The saved epoch is a completed boundary. In-progress updates between saved epochs and the exact data/RNG sequence are outside the checkpoint contract. Weight-only initialization accepts a bare state dict or a training checkpoint and loads only the model weights.
+Checkpoints contain model weights, criterion state, optimizer and scheduler states, epoch, monitoring state, and config. Resume restores criterion state when the loss recipe is compatible and the checkpoint contains it. Resume restores the monitoring counter when present and when the saved and requested monitors agree. Earlier checkpoints can omit the counter and criterion state. New checkpoints store resolved compatibility settings so environment-derived overrides can be detected. The saved epoch is a completed boundary. The best-model alias is reconciled with the selected weights before final evaluation. In-progress updates between saved epochs and the exact data/RNG sequence are outside the checkpoint contract. Weight-only initialization accepts a bare state dict or a training checkpoint and loads only the model weights.
 
 Hydra's working output directory holds the composed configuration and overrides under `.hydra/`. The training directory holds run snapshots, `info.log`, and checkpoints. The prediction directory is configured separately. This keeps the saved run and resume path independent of Hydra's timestamps. See [Experiments](experiments.md) for what to record alongside these files.
 

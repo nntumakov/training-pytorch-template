@@ -48,6 +48,7 @@ class WandBWriter(BaseWriter):
         """
         self.run: "Run | None" = None
         self.run_id = run_id
+        self._exit_code = 0
         if mode == "disabled":
             return
 
@@ -75,7 +76,13 @@ class WandBWriter(BaseWriter):
 
     def close(self) -> None:
         if self.run is not None:
-            self.run.finish()
+            if self._exit_code:
+                self.run.finish(exit_code=self._exit_code)
+            else:
+                self.run.finish()
+
+    def mark_failed(self, *, interrupted: bool) -> None:
+        self._exit_code = 130 if interrupted else 1
 
     def _enabled(self) -> bool:
         return self.run is not None

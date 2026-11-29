@@ -1,8 +1,9 @@
-import torch
+from re import fullmatch
 
 from src.datasets.utils.collate import Batch
 from src.metrics.tracker import BaseMetricTracker
 from src.trainer.abstract import BaseInferencer
+from src.trainer.checkpoint import write_checkpoint
 
 
 class Inferencer(BaseInferencer):
@@ -38,9 +39,22 @@ class Inferencer(BaseInferencer):
                 zip(predictions, labels, strict=True), start=sample_offset
             ):
                 output = {"pred_label": prediction.clone(), "label": label.clone()}
-                torch.save(output, self.save_path / part / f"output_{output_id}.pth")
+                write_checkpoint(
+                    output, self.save_path / part / f"output_{output_id}.pth"
+                )
 
         return batch
 
     def _prediction_count(self, batch: Batch) -> int:
         return batch["logits"].shape[0]
+
+    def _finish_export(self, part: str, sample_count: int) -> None:
+        assert self.save_path is not None
+        for path in (self.save_path / part).glob("output_*.pth"):
+            match = fullmatch(r"output_(0|[1-9][0-9]*)\.pth", path.name)
+            if (
+                match
+                and int(match[1]) >= sample_count
+                and (path.is_file() or path.is_symlink())
+            ):
+                path.unlink()

@@ -1,5 +1,5 @@
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from logging import Logger
@@ -21,10 +21,24 @@ from src.logger import BaseWriter
 from src.logger.composed import WriterFactory
 from src.logger.events import EventValue, emit_event, run_stage
 from src.logger.runtime import run_file, run_logger, writer_session
-from src.trainer import BaseTrainer, Trainer
+from src.trainer import BaseInferencer, BaseTrainer, Trainer
 from src.trainer.checkpoint import load_weights, write_checkpoint
-from src.utils.init import saving_init, set_random_seed
-from src.utils.io import ROOT_PATH
+from src.utils.init import (
+    resume_checkpoint,
+    saving_init,
+    set_random_seed,
+    training_output,
+)
+from src.utils.io import ROOT_PATH, directory_lock
+
+
+@dataclass(frozen=True)
+class TrainingResult:
+    """The fitted model, the checkpoint it represents and its selection score."""
+
+    model: nn.Module
+    checkpoint: Path
+    selection_score: float | None
 
 
 @dataclass(frozen=True)
@@ -48,6 +62,8 @@ class TrainExperiment(BaseExperiment[nn.Module]):
         output_dir: Path | None = None,
         writer_factory: WriterFactory | None = None,
         log_context: Mapping[str, EventValue] | None = None,
+        trainer_factory: Callable[..., BaseTrainer] | None = None,
+        inferencer_factory: Callable[..., BaseInferencer] | None = None,
     ) -> None:
         self.config = config
         self.evaluation = evaluation
@@ -55,14 +71,26 @@ class TrainExperiment(BaseExperiment[nn.Module]):
         self.output_dir = output_dir
         self.writer_factory = writer_factory
         self.log_context = dict(log_context or {})
+        self.trainer_factory = trainer_factory
+        self.inferencer_factory = inferencer_factory
         self._runtime: _TrainingRun | None = None
         self.checkpoint: Path | None = None
         self.selection_score: float | None = None
 
     def run(self) -> ExperimentResult[nn.Module]:
         """Keep the writer active through both stages of the experiment."""
-        self.checkpoint = None
-        self.selection_score = None
+        with self._session() as logger, run_stage(logger, "experiment"):
+            return super().run()
+
+    def fit(self) -> TrainingResult:
+        """Train and select weights without running final evaluation."""
+        with self._session() as logger, run_stage(logger, "experiment"):
+            model = self._fit()
+            assert self.checkpoint is not None
+            return TrainingResult(model, self.checkpoint, self.selection_score)
+
+    @contextmanager
+    def _session(self) -> Generator[Logger, None, None]:
         config = deepcopy(self.config)
         context = dict(self.log_context)
         with run_logger("train", context=context) as logger, ExitStack() as resources:
@@ -82,8 +110,17 @@ class TrainExperiment(BaseExperiment[nn.Module]):
                 context["run"] = config.writer.run_name
                 directory = (
                     self.output_dir
-                    or ROOT_PATH / settings.save_dir / config.writer.run_name
+                    or training_output(
+                        ROOT_PATH / settings.save_dir, config.writer.run_name
+                    )
                 ).resolve()
+                if ROOT_PATH.resolve().is_relative_to(directory):
+                    raise ValueError(
+                        f"Training directory cannot contain the project: {directory}"
+                    )
+                resources.enter_context(directory_lock(directory, blocking=False))
+                self.checkpoint = None
+                self.selection_score = None
                 saving_init(directory, config)
                 context["run_id"] = config.writer.run_id
                 resources.enter_context(run_file(logger, directory))
@@ -98,8 +135,7 @@ class TrainExperiment(BaseExperiment[nn.Module]):
 
             self._runtime = _TrainingRun(config, directory, logger, writer, monitor)
             try:
-                with run_stage(logger, "experiment"):
-                    return super().run()
+                yield logger
             finally:
                 self._runtime = None
 
@@ -124,7 +160,15 @@ class TrainExperiment(BaseExperiment[nn.Module]):
                     params=(p for p in model.parameters() if p.requires_grad),
                 )
                 logger.debug("%s", model)
-                trainer = Trainer(
+                trainer_factory = self.trainer_factory
+                if trainer_factory is None:
+                    recipe = settings.get("factory")
+                    trainer_factory = (
+                        Trainer
+                        if recipe is None
+                        else instantiate(recipe, _partial_=True)
+                    )
+                trainer = trainer_factory(
                     model=model,
                     criterion=criterion,
                     metrics=instantiate(config.metrics),
@@ -156,14 +200,23 @@ class TrainExperiment(BaseExperiment[nn.Module]):
             with run_stage(logger, "evaluation.prepare"):
                 config = deepcopy(self.config)
                 with open_dict(config):
-                    config.inferencer = {
-                        "device": config.trainer.device,
-                        "device_tensors": list(config.trainer.device_tensors),
-                    }
+                    config.inferencer = OmegaConf.merge(
+                        {
+                            "device": config.trainer.device,
+                            "device_tensors": list(config.trainer.device_tensors),
+                        },
+                        config.get("inferencer", {}),
+                    )
                 available = (split for split in config.datasets if split != "train")
                 splits = select_splits(available, splits)
         return flatten_metrics(
-            evaluate(config, model=model, splits=splits, logger=logger)
+            evaluate(
+                config,
+                model=model,
+                splits=splits,
+                logger=logger,
+                inferencer_factory=self.inferencer_factory,
+            )
         )
 
 
@@ -176,22 +229,53 @@ def _monitor(value: str) -> tuple[str, str] | None:
     return parts[0], parts[1]
 
 
-def _restore(trainer: BaseTrainer, path: Path) -> dict[str, Any]:
+def _compatibility_settings(config: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
+    sections = ("model", "optimizer", "lr_scheduler", "loss_function")
+    values = {}
+    for key in sections:
+        value = config.get(key)
+        values[key] = (
+            OmegaConf.to_container(value, resolve=True)
+            if OmegaConf.is_config(value)
+            else value
+        )
+    values["monitor"] = config["trainer"].get("monitor", "off")
+    return values
+
+
+def _saved_settings(state: dict[str, Any]) -> dict[str, Any]:
+    return (
+        state["resolved_settings"]
+        if "resolved_settings" in state
+        else _compatibility_settings(state["config"])
+    )
+
+
+def _owns_checkpoint(trainer: BaseTrainer, state: dict[str, Any]) -> bool:
+    current_id = trainer.config.writer.get("run_id")
+    saved_id = state["config"].get("writer", {}).get("run_id")
+    return current_id is None or saved_id is None or current_id == saved_id
+
+
+def _restore(
+    trainer: BaseTrainer, path: Path, current: dict[str, Any]
+) -> dict[str, Any]:
     trainer.logger.info("Loading checkpoint: %s", path)
     state: dict[str, Any] = torch.load(path, map_location="cpu", weights_only=False)
-    saved = state["config"]
-    current = trainer.config
-    if saved["model"] != current.model:
+    if not _owns_checkpoint(trainer, state):
+        raise ValueError("Checkpoint belongs to a different training run")
+    saved = _saved_settings(state)
+    if saved["model"] != current["model"]:
         trainer.logger.warning("Model configuration differs from the checkpoint")
     compatible = (
-        saved["optimizer"] == current.optimizer
-        and saved["lr_scheduler"] == current.lr_scheduler
+        saved["optimizer"] == current["optimizer"]
+        and saved["lr_scheduler"] == current["lr_scheduler"]
     )
     if not compatible:
         trainer.logger.warning(
             "Optimizer or scheduler configuration changed; using fresh state"
         )
-    criterion_compatible = saved.get("loss_function") == current.get("loss_function")
+    criterion_compatible = saved["loss_function"] == current["loss_function"]
     if not criterion_compatible:
         trainer.logger.warning(
             "Loss configuration changed; using fresh criterion state"
@@ -207,6 +291,7 @@ def _train(
 ) -> tuple[Path, float | None]:
     config = trainer.config
     settings = config.trainer
+    resolved_settings = _compatibility_settings(config)
     best_path = directory / "model_best.pth"
     selected: Path | None = None
     best_epoch: int | None = None
@@ -216,9 +301,9 @@ def _train(
     latest: Path | None = None
     history: list[EpochRecord] = []
     if (resume_from := settings.get("resume_from")) is not None:
-        latest = directory / resume_from
+        latest = resume_checkpoint(directory, resume_from)
         with run_stage(trainer.logger, "checkpoint.restore", checkpoint=str(latest)):
-            state = _restore(trainer, latest)
+            state = _restore(trainer, latest, resolved_settings)
         start = state["epoch"] + 1
         history = [
             record
@@ -233,7 +318,7 @@ def _train(
         )
         if (
             monitor is not None
-            and _monitor(state["config"]["trainer"].get("monitor", "off")) == monitor
+            and _monitor(_saved_settings(state)["monitor"]) == monitor
         ):
             best, stale = state["monitor_best"], state.get("not_improved_count", 0)
             best_epoch = state.get("best_epoch")
@@ -246,16 +331,18 @@ def _train(
                 if best_epoch is not None:
                     candidates.append(directory / f"checkpoint-epoch{best_epoch}.pth")
                 for path in candidates:
-                    if not path.is_file():
+                    if not path.is_file() or not path.resolve().is_relative_to(
+                        directory.resolve()
+                    ):
                         continue
                     prior = torch.load(path, map_location="cpu", weights_only=False)
                     epoch = prior["epoch"]
                     matches = (
-                        epoch < start
+                        _owns_checkpoint(trainer, prior)
+                        and epoch < start
                         and (best_epoch is None or epoch == best_epoch)
                         and prior["monitor_best"] == best
-                        and _monitor(prior["config"]["trainer"].get("monitor", "off"))
-                        == monitor
+                        and _monitor(_saved_settings(prior)["monitor"]) == monitor
                     )
                     del prior
                     if matches:
@@ -315,6 +402,7 @@ def _train(
                 "best_epoch": best_epoch,
                 "epoch_history": history,
                 "config": config,
+                "resolved_settings": resolved_settings,
             }
             paths = []
             if improved:
@@ -344,6 +432,20 @@ def _train(
             emit_event(trainer.logger, "fit.early_stop", epoch=epoch, patience=patience)
             break
 
+    assert latest is not None
+    selection_score = None
+    if monitor is not None and selected is not None:
+        with run_stage(trainer.logger, "weights", source=str(selected)):
+            load_weights(trainer.model, selected)
+        selection_score = best
+    else:
+        selected = latest
+    if selected != best_path:
+        write_checkpoint(selected, best_path)
+        if config.writer.log_checkpoints:
+            trainer.writer.add_checkpoint(str(best_path), str(directory.parent))
+    emit_event(trainer.logger, "checkpoint.selected", checkpoint=selected.name)
+
     if history:
         add_json = getattr(trainer.writer, "add_json", None)
         if add_json is not None:
@@ -356,15 +458,4 @@ def _train(
                 validation_splits=tuple(trainer.evaluation_dataloaders),
             )
 
-    if monitor is not None and selected is not None:
-        with run_stage(trainer.logger, "weights", source=str(selected)):
-            load_weights(trainer.model, selected)
-        emit_event(
-            trainer.logger,
-            "checkpoint.selected",
-            checkpoint=selected.name,
-        )
-        return selected, best
-    assert latest is not None
-    emit_event(trainer.logger, "checkpoint.selected", checkpoint=latest.name)
-    return latest, None
+    return selected, selection_score

@@ -69,7 +69,7 @@ The synthetic data are suitable for checking wiring and execution. The random la
 
 ## Training and resuming
 
-The baseline runs on the automatically selected CPU or CUDA device and tracks results with W&B. Use `writer=local` to record metrics, plots, and artifacts on disk. The W&B and Comet presets compose a local logger with the selected backend. Set `writer.mode=offline` for W&B offline mode or `writer.mode=disabled` to leave only the local logger active in the W&B preset. Select Comet with `writer=cometml` and configure its credentials separately. `writer.log_checkpoints=true` enables artifact logging through the selected adapter. Give each run a distinct `writer.run_name`. Setting `trainer.override=true` replaces the existing directory for that name.
+The baseline runs on the automatically selected CPU or CUDA device and tracks results with W&B. Use `writer=local` to record metrics, plots, and artifacts on disk. The W&B and Comet presets compose a local logger with the selected backend. Set `writer.mode=offline` for W&B offline mode or `writer.mode=disabled` to leave only the local logger active in the W&B preset. Select Comet with `writer=cometml` and configure its credentials separately. `writer.log_checkpoints=true` enables artifact logging through the selected adapter. Give each run a distinct `writer.run_name`. Setting `trainer.override=true` replaces a recognized template run for that name. The name must resolve inside `trainer.save_dir`. A training invocation holds the directory lock until it closes its writer.
 
 The baseline evaluates `val` during training. It uses `val_MulticlassAccuracy` to pick `model_best.pth` and to count epochs without improvement. Numbered checkpoints are saved at `trainer.save_period`, on normal completion, and on early stopping. Each file is published atomically. Use a numbered checkpoint to continue from a particular saved epoch.
 
@@ -80,7 +80,7 @@ uv run --no-sync train.py datasets=example_onebatchtest writer.mode=disabled \
   dataloader.num_workers=0
 ```
 
-Supply the same experiment settings or deliberately override them. `trainer.n_epochs` is the total epoch target. Resume uses the same run ID, starts after the saved epoch, and records its invocation under `resume-*/` in the run directory. On interruption, continue from an existing completed checkpoint. The template does not capture RNG state or a sampler cursor, so a resumed trajectory may differ from an uninterrupted one. If the optimizer or scheduler config differs, both are initialized from the new config. If the monitored metric changes, its best value and patience count start fresh. When resuming from an earlier epoch, keep the numbered checkpoint for its selected best epoch if `model_best.pth` now points to a later epoch. If those weights are unavailable and the score does not improve, the run logs a warning and evaluates its latest weights.
+Supply the same experiment settings or deliberately override them. `trainer.n_epochs` is the total epoch target. Resume uses the same run ID, starts after the saved epoch, and records its invocation under `resume-*/` in the run directory. On interruption, continue from an existing completed checkpoint. The template does not capture RNG state or a sampler cursor, so a resumed trajectory may differ from an uninterrupted one. If the effective optimizer or scheduler settings differ, both are initialized from the new config. Keep the resume checkpoint inside its run directory. New checkpoints record resolved compatibility settings alongside the original recipe. If the monitored metric changes, its best value and patience count start fresh. When resuming from an earlier epoch, keep the numbered checkpoint for its selected best epoch if `model_best.pth` now points to a later epoch. If those weights are unavailable and the score does not improve, the run logs a warning and evaluates its latest weights. After a successful fit, `model_best.pth` contains the weights actually selected, including this fallback.
 
 For transfer to a new run, give it a new name and use `+trainer.from_pretrained=<path>`. This initializes model weights before training with a fresh optimizer and scheduler. Choose either this setting or `trainer.resume_from`. Load checkpoints from trusted sources because a full training checkpoint includes a serialized config.
 
@@ -88,7 +88,7 @@ For transfer to a new run, give it a new name and use `+trainer.from_pretrained=
 
 - Use the model config that matches the checkpoint. Override `inferencer.from_pretrained` to evaluate a particular numbered or best checkpoint. Relative checkpoint paths are interpreted from the working directory. Use an absolute path if Hydra changes it.
 - Use `'inferencer.splits=[test]'` to select a partition, `inferencer.save_path=null` for metrics only and `'metrics.inference=[]'` for export without metrics. The example exporter expects labels. Adapt the exporter for unlabeled data.
-- Use a fresh output path for each evaluation. Earlier files in reused output directories can outlive the latest inference pass.
+- The classification exporter replaces numbered predictions for the evaluated splits and removes surplus numbered files after a successful shorter evaluation. Other files and unevaluated partitions stay in the output directory. An empty selected partition raises an error.
 - For a combined evaluation of validation and test, use the default `datasets=example_eval`. For a real experiment, put the intended held-out splits in an evaluation config.
 - Pass `writer=local` or `writer=mlflow` to track standalone inference. Set `inferencer.log_dir` to override its default log directory under `saved/inference/<run_name>/`. Prediction export still uses `inferencer.save_path`.
 
@@ -107,7 +107,7 @@ Configure `ComposedLogger` with the destinations your run needs. With a local wr
 MLflow exposes those records under the run's `events/` artifacts.
 The workflow writes training checkpoints and `info.log` to its run directory.
 
-Set `writer.tracking_uri` or `MLFLOW_TRACKING_URI` to select the server. The fallback is the local SQLite database `mlflow.db`. Set `writer.experiment_name` to choose the experiment and `writer.artifact_location` to set the storage URI when creating it. The writer stores its association in `mlflow-run.json`, with additional tracking destinations or experiments recorded under `mlflow-runs/`. Resume reuses each association for its original destination and experiment.
+Set `writer.tracking_uri` or `MLFLOW_TRACKING_URI` to select the server. The fallback is the local SQLite database `mlflow.db`. Set `writer.experiment_name` to choose the experiment and `writer.artifact_location` to set the storage URI when creating it. The writer stores its association in `mlflow-run.json`, with additional tracking destinations or experiments recorded under `mlflow-runs/`. Resume reuses each training association for its original destination and experiment. Standalone inference writes `mlflow-inference-run.json` and uses `mlflow-inference-runs/` for additional destinations. Existing training associations retain their filenames.
 
 The extra installs the tracking client and the local SQLite dependencies. Use a separate MLflow server installation if you need its browser UI.
 
@@ -143,7 +143,7 @@ result = TrainExperiment(config, writer_factory=create_writer).run()
 | `optimizer.lr`, `lr_scheduler` | Initial learning rate and per-optimizer-step scheduling. Use `lr_scheduler=null` to disable scheduling. For loader-length epochs with baseline StepLR, set `lr_scheduler.step_size` explicitly. |
 | `trainer.monitor`, `trainer.early_stop` | Selection in the form `max val_MulticlassAccuracy`, `min val_loss`, or `off`. Patience counts epochs without strict improvement. A nonpositive patience disables early stopping. |
 | `trainer.log_step`, `trainer.save_period` | Batch logging cadence and numbered checkpoint cadence, respectively. Use positive integers. |
-| `+trainer.max_grad_norm`, `trainer.skip_oom` | Optional gradient clipping and opt-in skipping of CUDA OOM batches. The default fails on OOM so an experiment cannot silently use a smaller update budget. |
+| `+trainer.max_grad_norm`, `trainer.skip_oom` | Optional gradient clipping and opt-in skipping of CUDA OOM before optimizer updates. Skips clear partial gradients. OOM during optimization or reporting fails the run. |
 | `dataloader.batch_size`, `dataloader.num_workers` | Shared loader settings. Training drops the last incomplete batch and requires at least one full batch. Evaluation keeps incomplete batches. |
 | `trainer.seed`, `inferencer.seed` | Entry point RNG seed, including first generation of synthetic splits. |
 | `trainer.loss_weight_key` | Optional scalar batch field for weighting all reported loss means. The default uses label count when available and one per batch otherwise. |

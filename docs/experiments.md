@@ -164,6 +164,10 @@ result = study.run()
 print(study.winner, result.metrics)
 ```
 
+Candidates call `TrainExperiment.fit()` for the selected model, checkpoint and
+validation score. Only the study winner enters the configured final evaluator.
+Validation metrics can use fields produced by the criterion during fitting.
+
 `study.trials` and `study.winner` report the selection evidence. `result.metrics`
 reports final evaluation of `result.model`. A persisted study keeps trial
 checkpoints and atomically updates its selection journal, `study.json`, after
