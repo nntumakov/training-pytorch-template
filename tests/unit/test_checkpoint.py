@@ -11,7 +11,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from src.experiments.training import _monitor, _train
-from src.trainer import BaseTrainer
+from src.trainer import Trainer
 from src.trainer.checkpoint import load_weights, write_checkpoint
 from src.utils.init import saving_init
 from tests.support import IndexedExamples
@@ -76,7 +76,7 @@ class CheckpointTest(unittest.TestCase):
             with self.subTest(monitor=monitor), TemporaryDirectory() as directory:
                 config = deepcopy(saved_config)
                 config.trainer.monitor = monitor
-                trainer = BaseTrainer(
+                trainer = Trainer(
                     model=model,
                     criterion=nn.CrossEntropyLoss(),
                     metrics={"train": [], "inference": []},

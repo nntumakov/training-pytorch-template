@@ -1,6 +1,8 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from logging import Logger
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,9 +13,13 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import nn
 
 from src.datasets.utils.core import select_splits
-from src.experiments.abstract import BaseExperiment
+from src.experiments.abstract import BaseExperiment, ExperimentResult
 from src.experiments.evaluation import evaluate, flatten_metrics
+from src.experiments.plots import log_objective_plot
 from src.experiments.training import TrainExperiment
+from src.logger import BaseWriter, LocalLogger
+from src.logger.events import EventValue, emit_event, run_stage
+from src.logger.runtime import run_file, run_logger, writer_session
 from src.metrics import Metrics
 from src.utils.io import write_json
 
@@ -47,6 +53,7 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
         validation_split: str = "val",
         final_splits: tuple[str, ...] | None = None,
         output_dir: Path | None = None,
+        study_writer_factory: Callable[[], BaseWriter] = LocalLogger,
     ) -> None:
         self.training = training
         self.evaluation = evaluation
@@ -58,20 +65,48 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
         self.validation_split = validation_split
         self.final_splits = final_splits
         self.output_dir = output_dir
+        self.study_writer_factory = study_writer_factory
         self.trials: list[TrialResult] = []
         self.winner: TrialResult | None = None
+        self._runtime: (
+            tuple[Path, dict[str, "BaseDistribution"], Logger, BaseWriter | None] | None
+        ) = None
 
-    def _fit(self) -> nn.Module:
+    def run(self) -> ExperimentResult[nn.Module]:
+        """Keep study diagnostics and final evaluation on the study writer."""
         self.trials.clear()
         self.winner = None
-        distributions = self._validate()
-        if self.output_dir is None:
-            with TemporaryDirectory(prefix="pytorch-study-") as directory:
-                return self._search(Path(directory), distributions)
+        context: dict[str, EventValue] = {}
+        with run_logger("study", context=context) as logger, ExitStack() as resources:
+            with run_stage(logger, "setup"):
+                distributions = self._validate()
+                writer = None
+                if self.output_dir is None:
+                    directory = Path(
+                        resources.enter_context(
+                            TemporaryDirectory(prefix="pytorch-study-")
+                        )
+                    )
+                else:
+                    directory = self.output_dir.resolve()
+                    directory.mkdir(parents=True)
+                    resources.enter_context(run_file(logger, directory))
+                    writer = self.study_writer_factory()
+                    resources.enter_context(writer_session(writer, logger, directory))
 
-        directory = self.output_dir.resolve()
-        directory.mkdir(parents=True)
-        return self._search(directory, distributions)
+            context["study"] = directory.name
+            self._runtime = directory, distributions, logger, writer
+            try:
+                with run_stage(logger, "experiment"):
+                    return super().run()
+            finally:
+                self._runtime = None
+
+    def _fit(self) -> nn.Module:
+        assert self._runtime is not None
+        directory, distributions, logger, writer = self._runtime
+        with run_stage(logger, "study", trials=self.n_trials, direction=self.direction):
+            return self._search(directory, distributions, logger, writer)
 
     def _validate(self) -> dict[str, "BaseDistribution"]:
         if type(self.n_trials) is not int or self.n_trials < 1:
@@ -128,7 +163,11 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
         return distributions
 
     def _search(
-        self, directory: Path, distributions: dict[str, "BaseDistribution"]
+        self,
+        directory: Path,
+        distributions: dict[str, "BaseDistribution"],
+        logger: Logger,
+        writer: BaseWriter | None = None,
     ) -> nn.Module:
         try:
             import optuna
@@ -148,25 +187,46 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
             trial = study.ask(fixed_distributions=distributions)
             experiment = None
             result = None
+            candidate_error = None
             try:
-                config = deepcopy(self.training)
-                for path, value in trial.params.items():
-                    OmegaConf.update(config, path, value, merge=False)
-                with open_dict(config.datasets):
-                    for split in list(config.datasets):
-                        if split not in {"train", self.validation_split}:
-                            del config.datasets[split]
-                config.trainer.monitor = f"{monitor} {key}"
-                config.writer.run_name = f"{directory.name}-trial-{trial.number}"
-                experiment = TrainExperiment(
-                    config, output_dir=directory / f"trial-{trial.number}"
-                )
-                result = experiment.run()
-                score = experiment.selection_score
-                if score is None or not isfinite(score):
-                    raise ValueError(f"Missing or non-finite validation score: {key}")
+                with run_stage(logger, "trial", trial=trial.number) as outcome:
+                    if writer is not None:
+                        writer.set_step(trial.number, "validation")
+                    try:
+                        config = deepcopy(self.training)
+                        for path, value in trial.params.items():
+                            OmegaConf.update(config, path, value, merge=False)
+                        with open_dict(config.datasets):
+                            for split in list(config.datasets):
+                                if split not in {"train", self.validation_split}:
+                                    del config.datasets[split]
+                        config.trainer.monitor = f"{monitor} {key}"
+                        config.writer.run_name = (
+                            f"{directory.name}-trial-{trial.number}"
+                        )
+                        experiment = TrainExperiment(
+                            config,
+                            output_dir=directory / f"trial-{trial.number}",
+                            log_context={
+                                "trial": trial.number,
+                                "study": directory.name,
+                            },
+                        )
+                        result = experiment.run()
+                        score = experiment.selection_score
+                        if score is None or not isfinite(score):
+                            raise ValueError(
+                                f"Missing or non-finite validation score: {key}"
+                            )
+                    except Exception as error:
+                        study.tell(trial, state=optuna.trial.TrialState.FAIL)
+                        candidate_error = error
+                        raise
+                    study.tell(trial, score)
+                    outcome["score"] = score
             except Exception as error:
-                study.tell(trial, state=optuna.trial.TrialState.FAIL)
+                if error is not candidate_error:
+                    raise
                 record = TrialResult(
                     trial.number,
                     trial.params,
@@ -178,7 +238,7 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
                     error=f"{type(error).__name__}: {error}",
                 )
             else:
-                study.tell(trial, score)
+                assert result is not None and experiment is not None
                 record = TrialResult(
                     trial.number,
                     trial.params,
@@ -193,23 +253,49 @@ class OptunaExperiment(BaseExperiment[nn.Module]):
                 del result
             self.trials.append(record)
             if self.output_dir is not None:
-                write_json(
-                    {
-                        "best_trial": self.winner.number
-                        if self.winner is not None
-                        else None,
-                        "trials": [_trial_json(record) for record in self.trials],
-                    },
-                    directory / "study.json",
-                    atomic=True,
-                )
-        if winner is None:
+                journal = {
+                    "best_trial": self.winner.number
+                    if self.winner is not None
+                    else None,
+                    "trials": [_trial_json(trial) for trial in self.trials],
+                }
+                write_json(journal, directory / "study.json", atomic=True)
+                if writer is not None:
+                    writer.add_json("study", journal)
+                    if record.score is not None:
+                        writer.add_scalar(self.metric, record.score)
+        if winner is None or self.winner is None:
             raise RuntimeError("No eligible trial produced a fitted model")
+        emit_event(
+            logger,
+            "study.selected",
+            trial=self.winner.number,
+            score=self.winner.score,
+        )
+        if writer is not None:
+            scores = [
+                (trial.number, trial.score)
+                for trial in self.trials
+                if trial.status == "complete" and trial.score is not None
+            ]
+            log_objective_plot(
+                writer,
+                scores,
+                metric=key,
+                minimize=self.direction == "minimize",
+            )
         return winner
 
     def _evaluate(self, model: nn.Module) -> dict[str, float]:
+        assert self._runtime is not None
+        _, _, logger, _ = self._runtime
         return flatten_metrics(
-            evaluate(self.evaluation, model=model, splits=self.final_splits)
+            evaluate(
+                self.evaluation,
+                model=model,
+                splits=self.final_splits,
+                logger=logger,
+            )
         )
 
 

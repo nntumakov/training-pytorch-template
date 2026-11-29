@@ -34,6 +34,27 @@ Keep base classes and their contracts in the component package's `abstract.py` m
 
 Pass `train_metrics` and `evaluation_metrics` when constructing a `Trainer` with custom trackers. `Inferencer` accepts `evaluation_metrics`. Register any reported losses and the training gradient norm in the corresponding tracker. Each validation or inference partition starts with a tracker reset.
 
+For a custom training loop step, implement `BaseTrainer._process_training_batch`, or override `Trainer.process_batch` to adapt the bundled implementation. Both training and validation use the same step. The training loop expects a scalar `loss` in the returned batch for its progress log. For a custom inference task, subclass `BaseInferencer` and implement `process_batch` to compute outputs and update the supplied tracker. If the task exports predictions, implement `_prediction_count` to tell the loop how many outputs were written in a batch.
+
+`BaseWriter` implements step, phase, throughput, metric names, scalar batches, and media preparation. To write a new adapter, implement `_write_scalars`, `_write_checkpoint`, and `close`. Add the protected media hooks for the payloads the backend supports. Existing custom writers can implement the public methods directly. The W&B and Comet adapters translate the prepared data into SDK calls.
+
+Use `LocalLogger(directory=...)` for filesystem output and
+`ComposedLogger(first, second)` for explicit fan-out. A local writer without a
+configured directory binds to the run directory. A custom Hydra writer recipe
+can target `src.logger.ComposedLogger` with `_convert_: all` and put each writer
+under `writers` as a factory with `_partial_: true`. The composer opens them in order
+and closes each acquired destination once in reverse order.
+
+Use `run_stage` from `src.logger.events` for an operation with a start and an
+outcome. Set split, epoch, or trial fields on the stage and add result fields
+to the mapping it yields. Use `emit_event` for isolated decisions such as
+`checkpoint.selected`, and normal `logger.info` or `logger.warning` calls for
+diagnostic messages. These all publish through standard Python logging.
+`src.logger.runtime` owns the invocation handlers and writer lifecycle.
+A writer can implement `add_event(RunEvent)` to retain diagnostics. Its
+inherited implementation signals that diagnostics are unsupported, which
+produces a warning once per destination for the invocation.
+
 Implement `update`, `compute`, and `reset` on a `PartitionMetric` to produce the scalar reported for the partition. Use a plain `BaseMetric` when one result per batch can be averaged equally. `Trainer._log_batch` receives the current logging batch in training and the last batch plus the actual split name in validation.
 
 The extension example runs a custom loss, a partition metric, and a logging hook together. The model consumes `data_object` and adds `logits`. The loss consumes `logits` and `labels`, returns a differentiable `loss` and an `auxiliary` loss, and emits the count in `observations`. The metric accumulates the number of labels across the partition. Run the example from the repository root.
@@ -56,7 +77,7 @@ Unittest and the `python-comment-style` pre-commit hook share the checker. Run i
 
 ## Verification
 
-Run these local checks from the repository root. The commands use Python 3.12 for the normal development environment. For compatibility verification, run full discovery with `dev,tuning` on Python 3.10, 3.11, and 3.12.
+Run these local checks from the repository root. The commands use Python 3.12 for the normal development environment. For compatibility verification, run full discovery with `dev,tuning,mlflow` on Python 3.10, 3.11, and 3.12.
 
 ```bash
 uv sync --locked --extra dev --python 3.12
@@ -77,10 +98,10 @@ uv run --no-sync pre-commit run --all-files
 | Pre-commit | File hooks check whitespace, YAML, TOML, JSON, and other repository hygiene. The Python hooks can fix lint and formatting issues and run the type and comment checks. |
 | OpenSpec validation | For changes to declared behavior, validate the change and the main specs in strict mode. This requires Node.js. See [OpenSpec](openspec.md). |
 
-The tests run on CPU with temporary data and no tracking credentials. The `dev` profile skips Optuna-dependent cases. In that profile, ty allows the two optional Optuna imports in the tuning module to remain unresolved. Use `dev,tuning` to resolve those imports and run the full suite.
+The tests run on CPU with temporary data and no tracking credentials. The `dev` profile skips the Optuna and real MLflow integration tests. Ty permits unresolved optional SDK imports in the adapter and its tests. Install both extras for the full suite, which uses a temporary SQLite tracking database for MLflow.
 
 ```bash
-uv sync --locked --extra dev --extra tuning --python 3.12
+uv sync --locked --extra dev --extra tuning --extra mlflow --python 3.12
 uv run --no-sync python -m unittest discover -s tests/unit -v
 uv run --no-sync python -m unittest discover -s tests/integration -v
 uv run --no-sync python -m unittest discover -s tests/e2e -v

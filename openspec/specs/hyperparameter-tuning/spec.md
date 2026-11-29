@@ -6,6 +6,16 @@ Obtain a fitted model through a bounded search and keep its trial evidence disti
 
 ## Requirements
 
+### Requirement: Plot the validation objective
+
+A completed persistent study with an eligible trial SHALL emit a plot of successful validation scores and the best score so far through its configured study writer. The default local study writer SHALL publish that plot as a PNG.
+
+#### Scenario: Inspect a completed study
+
+- **WHEN** a persistent study finishes after successful and unsuccessful trials
+- **THEN** the plot SHALL identify successful scores by their original trial numbers
+- **AND** its running best line SHALL follow the configured direction
+
 ### Requirement: Bounded built-in search
 
 The built-in search SHALL accept a training recipe, search space, sampler seed, trial budget, and validation objective with an explicit direction. Each candidate SHALL start with fresh runtime state and isolated outputs.

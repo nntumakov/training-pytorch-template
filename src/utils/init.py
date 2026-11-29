@@ -74,7 +74,6 @@ def log_git_commit_and_patch(save_dir: Path) -> None:
     Args:
         save_dir (Path): directory to save patch and commit in
     """
-    print("Logging git commit and patch...")
     commit_path = save_dir / "git_commit.txt"
     patch_path = save_dir / "git_diff.patch"
     with commit_path.open("w") as f:
@@ -95,7 +94,6 @@ def resume_config(save_dir: Path) -> str:
     """
     saved_config = OmegaConf.load(save_dir / "config.yaml")
     run_id = saved_config.writer.run_id
-    print(f"Resuming training from run {run_id}...")
     return run_id
 
 
@@ -118,7 +116,6 @@ def saving_init(save_dir: Path, config: DictConfig) -> None:
             run_id = resume_config(save_dir)
             snapshot_dir = Path(mkdtemp(prefix="resume-", dir=save_dir))
         elif config.trainer.override:
-            print(f"Overriding save directory '{save_dir}'...")
             shutil.rmtree(str(save_dir))
         elif not config.trainer.override:
             raise ValueError(

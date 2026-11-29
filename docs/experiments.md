@@ -36,6 +36,17 @@ Each job has its own run directory. Hydra's launcher outputs are separate from t
 
 Training logs are cumulative within the current epoch. Validation and test metrics are per partition. Stateful metrics such as macro accuracy use predictions across the entire partition, and the example losses weight the per-batch mean by the number of labels. If reported losses share a different denominator, expose its count in the batch and set `trainer.loss_weight_key`. Use matching reductions and report the sample counts. Test predictions follow loader order, so carry stable sample IDs through export when joining predictions back to source examples.
 
+## Read the plots
+
+Completed training runs emit plots and epoch history through the configured writer. `writer=local` uses the filesystem. The bundled W&B and Comet recipes use `ComposedLogger` with a local destination and an SDK adapter.
+
+- `loss.png` shows training and validation losses by epoch.
+- `metrics.png` shows the other tracked training and validation metrics.
+- `optimizer.png` shows end-of-epoch learning rates and the training gradient norm.
+- `history.json` contains the epoch-level values used for the plots.
+
+The local destination saves these files and appends step-level scalar events to `metrics.jsonl`. `writer=wandb writer.mode=disabled` leaves the local destination active. An SDK writer receives plots as images. A resumed run redraws the plots from the history stored in its starting checkpoint and the epochs it completes. Older checkpoints start a new plot history from the first resumed epoch.
+
 ## Write a custom experiment
 
 Subclass `BaseExperiment[ModelT]`. Implement `_fit()` to produce the fitted
@@ -154,7 +165,15 @@ print(study.winner, result.metrics)
 ```
 
 `study.trials` and `study.winner` report the selection evidence. `result.metrics`
-reports final evaluation of `result.model`. A new output directory keeps trial
-checkpoints and `study.json`. Passing `output_dir=None` uses temporary trial
-storage and keeps the fitted winner and history in memory. Failed candidates
-consume budget, and each completed record is written before the next candidate.
+reports final evaluation of `result.model`. A persisted study keeps trial
+checkpoints and atomically updates its selection journal, `study.json`, after
+each finished candidate. Passing `output_dir=None`
+uses temporary trial storage and keeps the fitted winner and history in memory.
+Failed candidates consume budget.
+
+Configure `study_writer` as a Hydra writer factory, or pass
+`study_writer_factory` from Python. Writers that support JSON artifacts also
+receive the journal. With a qualifying trial, the study sends
+`plots/objective.png` to its writer with validation
+scores and the running best score. Individual trial directories contain the
+usual training output for each trial's configured writer.

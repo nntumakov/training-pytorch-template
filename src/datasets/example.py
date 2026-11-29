@@ -69,8 +69,7 @@ class ExampleDataset(BaseDataset):
         )
         number_of_zeros = len(str(dataset_length))
 
-        print("Creating Example Dataset")
-        for i in tqdm(range(dataset_length)):
+        for i in tqdm(range(dataset_length), disable=None):
             example_path = data_path / f"{i:0{number_of_zeros}d}.pt"
             example_data = torch.randn(input_length, generator=generator)
             example_label = int(

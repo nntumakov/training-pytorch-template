@@ -2,28 +2,44 @@
 
 ## Composition and execution
 
-`train.py`, `inference.py`, and `tune.py` are the CLI entry points. Hydra composes recipes from `configs/`. The training and evaluation workflows resolve the device, set the seed, and instantiate components. The training runtime uses plain PyTorch on one device. The baseline scheduler advances once per optimizer update. For loader-length epochs with `trainer.epoch_len=null`, give the baseline StepLR an explicit integer `lr_scheduler.step_size` or select a suitable scheduler.
+`main.py` launches the `BaseExperiment` selected by the Hydra recipe. `train.py`, `inference.py`, and `tune.py` provide dedicated entry points. Hydra composes recipes from `configs/`. The training and evaluation workflows resolve the device, set the seed, and instantiate components. The training runtime uses plain PyTorch on one device. The baseline scheduler advances once per optimizer update. For loader-length epochs with `trainer.epoch_len=null`, give the baseline StepLR an explicit integer `lr_scheduler.step_size` or select a suitable scheduler.
 
 `BaseExperiment[ModelT].run()` calls `_fit() -> ModelT` and passes the same object
 to `_evaluate(model) -> Mapping[str, float]`. It returns an
 `ExperimentResult[ModelT]` containing both. Custom experiments choose how to fit
 and evaluate their model and can return any model type. `TrainExperiment`
 controls epochs, model selection, early stopping, and checkpoint policy.
-`BaseTrainer` executes training and validation passes and exposes runtime state,
-while `Trainer` owns the task-specific batch step. `OptunaExperiment` fits fresh
+`BaseTrainer` is the abstract training and validation loop. It manages
+runtime state for checkpoints. `Trainer` implements the batch step, including
+the loss, backward pass, and optimizer update. `OptunaExperiment` fits fresh
 candidates, compares their validation scores, and evaluates the selected model
 on the final splits. It retains trial history separately from final metrics.
 
-`Inferencer` runs evaluation on supplied weights and supports standalone
-checkpoint loading. Evaluation switches the model to eval mode and runs without
-gradients. Training and inference share batch preparation and weight loading.
-Writer adapters implement `BaseWriter` for step and phase, scalar writes,
-checkpoint reporting, and close. `TrainExperiment` acquires its writer through
-Hydra with a resolved configuration snapshot and closes it when fitting ends.
-Adapters release any backend run acquired before a setup failure. All due
-checkpoints for a completed epoch are published before artifact reporting.
-`Trainer._log_batch` is the example's hook for task-specific
-media or sample logging.
+`BaseInferencer` is the abstract evaluation loop for fitted models or
+standalone checkpoints. It selects partitions, sets eval mode, disables
+gradients, and resets metric state for each partition. `Inferencer` implements
+classification inference and prediction export. Training and inference share
+batch preparation and weight loading.
+Writer adapters use `BaseWriter` for step and phase, scalar batching, and media
+preparation. They implement the SDK calls and backend lifecycle.
+`LocalLogger` persists metrics and artifacts on disk. `MLflowLogger` uses its
+own tracking client and explicit run ID. `ComposedLogger` dispatches to each
+unique configured destination, including shared leaves in a nested composition.
+
+The workflow logger publishes each application diagnostic once. Its handlers
+send INFO and higher to stderr, DEBUG and higher to the rotating `info.log`
+when a run directory is available, and INFO and higher to active writers.
+`LocalLogger` stores the structured records in `events.jsonl`. MLflow stores the
+same records as run artifacts. Hydra owns config snapshots and infrastructure
+messages. CLI metrics go to stdout.
+
+Training and tuning keep their writer open through final evaluation so the
+same run records its outcome. Final evaluation diagnostics preserve the
+training validation scalar history. Standalone inference reports its own
+partition scalars when a writer is configured. All due checkpoints for a
+completed epoch are published before artifact reporting.
+`Trainer._log_batch` is the example's hook for task-specific media or sample
+logging through a writer adapter's media methods.
 
 ## Data and batch contract
 
@@ -62,8 +78,13 @@ The baseline uses validation for model selection. The separate inference config 
 
 The run directory contains the original composed Hydra config and a Git commit plus working-tree diff. Git does not include untracked files in this diff. Resume writes a new snapshot in the same run directory and retains the original files and run ID. Dataset versions and precise environment details such as CUDA drivers are outside the current snapshot, so capture them when they affect comparison.
 
+Completed training epochs supply loss, metric, learning-rate and gradient-norm
+plots through the writer. Checkpoints carry the recorded series through their own epoch, so resume
+can redraw the history from the checkpoint it loaded. Optuna plots its
+validation objective across trials when study artifacts are saved.
+
 Checkpoints contain model weights, criterion state, optimizer and scheduler states, epoch, monitoring state, and config. Resume restores criterion state when the loss recipe is compatible and the checkpoint contains it. Resume restores the monitoring counter when present and when the saved and requested monitors agree. Earlier checkpoints can omit the counter and criterion state. The saved epoch is a completed boundary. In-progress updates between saved epochs and the exact data/RNG sequence are outside the checkpoint contract. Weight-only initialization accepts a bare state dict or a training checkpoint and loads only the model weights.
 
-Hydra's working output directory holds launcher logs and overrides. The training directory holds run snapshots, a text log, and checkpoints. The prediction directory is configured separately. This keeps the saved run and resume path independent of Hydra's timestamps. See [Experiments](experiments.md) for what to record alongside these files.
+Hydra's working output directory holds the composed configuration and overrides under `.hydra/`. The training directory holds run snapshots, `info.log`, and checkpoints. The prediction directory is configured separately. This keeps the saved run and resume path independent of Hydra's timestamps. See [Experiments](experiments.md) for what to record alongside these files.
 
 The specification files under [`openspec/specs/`](../openspec/specs/) describe the behavior that changes should preserve.

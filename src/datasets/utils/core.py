@@ -1,5 +1,7 @@
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
+from contextlib import nullcontext
 from itertools import repeat
+from logging import Logger
 
 from hydra.utils import instantiate
 from omegaconf import DictConfig
@@ -8,6 +10,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from src.datasets.utils.collate import Batch, collate_fn
+from src.logger.events import run_stage
 from src.utils.init import set_worker_seed
 
 BatchTransforms = Mapping[str, MutableMapping[str, nn.Module] | None]
@@ -77,6 +80,7 @@ def get_dataloaders(
     *,
     splits: Sequence[str] | None = None,
     training: bool = True,
+    logger: Logger | None = None,
 ) -> tuple[dict[str, DataLoader[Batch]], BatchTransforms | None]:
     """
     Create dataloaders for each of the dataset partitions.
@@ -101,23 +105,31 @@ def get_dataloaders(
 
     dataloaders: dict[str, DataLoader[Batch]] = {}
     for dataset_partition in selected:
-        dataset = instantiate(config.datasets[dataset_partition])
-
-        is_train = training and dataset_partition == "train"
-        if is_train and config.dataloader.batch_size > len(dataset):
-            raise ValueError(
-                f"The training batch size ({config.dataloader.batch_size}) "
-                f"exceeds the dataset length ({len(dataset)}) with drop_last enabled"
-            )
-
-        partition_dataloader: DataLoader[Batch] = instantiate(
-            config.dataloader,
-            dataset=dataset,
-            collate_fn=collate_fn,
-            drop_last=is_train,
-            shuffle=is_train,
-            worker_init_fn=set_worker_seed,
+        stage = (
+            run_stage(logger, "data", split=dataset_partition)
+            if logger is not None
+            else nullcontext()
         )
-        dataloaders[dataset_partition] = partition_dataloader
+        with stage as outcome:
+            dataset = instantiate(config.datasets[dataset_partition])
+
+            is_train = training and dataset_partition == "train"
+            if is_train and config.dataloader.batch_size > len(dataset):
+                raise ValueError(
+                    f"The training batch size ({config.dataloader.batch_size}) "
+                    f"exceeds the dataset length ({len(dataset)}) with drop_last enabled"
+                )
+
+            partition_dataloader: DataLoader[Batch] = instantiate(
+                config.dataloader,
+                dataset=dataset,
+                collate_fn=collate_fn,
+                drop_last=is_train,
+                shuffle=is_train,
+                worker_init_fn=set_worker_seed,
+            )
+            dataloaders[dataset_partition] = partition_dataloader
+            if outcome is not None:
+                outcome.update(samples=len(dataset), batches=len(partition_dataloader))
 
     return dataloaders, batch_transforms

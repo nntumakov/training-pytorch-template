@@ -56,6 +56,7 @@ class TrainingPersistenceTest(unittest.TestCase):
                 if name == "legacy":
                     state = self.checkpoint(directory)
                     del state["criterion_state_dict"]
+                    del state["epoch_history"]
                     torch.save(state, directory / "checkpoint-epoch1.pth")
                 config = recipe(
                     **{
@@ -79,6 +80,8 @@ class TrainingPersistenceTest(unittest.TestCase):
                     TrainExperiment(config, output_dir=directory).run()
                 self.assertEqual(observed, [expected])
                 resumed = self.checkpoint(directory, 2)
+                epochs = [record["epoch"] for record in resumed["epoch_history"]]
+                self.assertEqual(epochs, [2] if name == "legacy" else [1, 2])
                 self.assertEqual(
                     resumed["criterion_state_dict"]["training_batches"].item(),
                     expected + 1,

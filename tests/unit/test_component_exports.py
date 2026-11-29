@@ -1,5 +1,8 @@
 import unittest
 from importlib import import_module
+from inspect import isabstract
+
+from src.trainer import BaseInferencer, BaseTrainer, Inferencer, Trainer
 
 
 class ComponentExportsTest(unittest.TestCase):
@@ -13,6 +16,7 @@ class ComponentExportsTest(unittest.TestCase):
             ("src.metrics", "PartitionMetric"),
             ("src.metrics.tracker", "BaseMetricTracker"),
             ("src.model", "BaseModel"),
+            ("src.trainer", "BaseInferencer"),
             ("src.trainer", "BaseTrainer"),
         )
         for package_name, class_name in components:
@@ -21,3 +25,13 @@ class ComponentExportsTest(unittest.TestCase):
                 self.assertIn(class_name, package.__all__)
                 component = getattr(package, class_name)
                 self.assertEqual(component.__module__, f"{package_name}.abstract")
+
+    def test_trainer_and_inferencer_require_task_specific_steps(self) -> None:
+        for base, implementation in (
+            (BaseTrainer, Trainer),
+            (BaseInferencer, Inferencer),
+        ):
+            with self.subTest(base=base.__name__):
+                self.assertTrue(isabstract(base))
+                self.assertTrue(issubclass(implementation, base))
+                self.assertFalse(isabstract(implementation))

@@ -1,0 +1,6 @@
+_target_: src.logger.LocalLogger
+run_name: testing
+directory: null
+loss_names: [loss]
+log_checkpoints: false
+id_length: 8

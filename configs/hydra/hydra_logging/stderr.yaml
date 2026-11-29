@@ -1,0 +1,13 @@
+version: 1
+formatters:
+  hydra:
+    format: "[%(asctime)s][HYDRA] %(message)s"
+handlers:
+  console:
+    class: logging.StreamHandler
+    formatter: hydra
+    stream: ext://sys.stderr
+root:
+  level: INFO
+  handlers: [console]
+disable_existing_loggers: false

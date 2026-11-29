@@ -100,7 +100,7 @@ class ComponentWiringTest(unittest.TestCase):
         result = TrainExperiment(recipe(), output_dir=self.root / "baseline").run()
         self.assertIsInstance(result.model, BaselineModel)
 
-    def test_writer_gets_resolved_private_metadata_and_closes_before_evaluation(
+    def test_writer_gets_private_metadata_and_closes_after_evaluation(
         self,
     ) -> None:
         config = recipe()
@@ -121,21 +121,33 @@ class ComponentWiringTest(unittest.TestCase):
             acquired.append(writer)
 
         directory = self.root / "metadata"
+        images: list[str] = []
 
-        def evaluate_after_close(
+        def record_image(name: str, path: Path) -> None:
+            self.assertEqual(acquired[0].closed, 0)
+            self.assertTrue(path.is_file())
+            images.append(name)
+
+        def evaluate_before_close(
             *args: Any, **kwargs: Any
         ) -> dict[str, dict[str, float]]:
-            self.assertEqual([writer.closed for writer in acquired], [1])
+            self.assertEqual([writer.closed for writer in acquired], [0])
             return evaluate(*args, **kwargs)
 
         with (
             patch.object(RecordingWriter, "__init__", new=mutate_metadata),
+            patch.object(RecordingWriter, "add_image", side_effect=record_image),
             patch(
-                "src.experiments.training.evaluate", side_effect=evaluate_after_close
+                "src.experiments.training.evaluate", side_effect=evaluate_before_close
             ) as final,
         ):
             TrainExperiment(config, output_dir=directory).run()
         final.assert_called_once()
+        self.assertEqual([writer.closed for writer in acquired], [1])
+        self.assertEqual(
+            set(images), {"plots/loss", "plots/metrics", "plots/optimizer"}
+        )
+        self.assertFalse((directory / "plots").exists())
         state = torch.load(directory / "checkpoint-epoch1.pth", weights_only=False)
         self.assertEqual(state["lr_scheduler"]["step_size"], 1)
         self.assertEqual(state["config"].trainer.epoch_len, 1)

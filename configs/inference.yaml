@@ -4,7 +4,10 @@ defaults:
   - datasets: example_eval # we do not want to run inference on training data
   - dataloader: example
   - transforms: example
+  - optional writer: null
   - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: stderr
 inferencer:
   device_tensors: ["data_object", "labels"] # which tensors should be on device (ex. GPU)
   device: auto # device name or "auto"
@@ -12,3 +15,4 @@ inferencer:
   seed: 1
   splits: null # null evaluates every configured split
   from_pretrained: "saved/testing/model_best.pth" # path to the pretrained model
+  log_dir: null

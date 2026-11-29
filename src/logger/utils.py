@@ -1,19 +1,21 @@
 import io
 import logging
 import logging.config
+import wave
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from numpy.typing import NDArray
 from omegaconf import DictConfig
 from PIL import Image
 from torch import Tensor
 from torchvision.transforms import ToTensor
 
 from src.utils.io import read_json
-
-plt.switch_backend("agg")
 
 LOG_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -65,7 +67,9 @@ def setup_logging(
     elif Path(log_config).is_file():
         config = read_json(log_config)
     else:
-        print(f"Warning: logging configuration file is not found in {log_config}.")
+        logging.getLogger(__name__).warning(
+            "Logging configuration file not found: %s", log_config
+        )
         logging.basicConfig(level=default_level)
         return
 
@@ -90,18 +94,38 @@ def plot_images(imgs: Tensor, config: DictConfig) -> Tensor:
     """
     names = config.writer.names
     figsize = config.writer.figsize
-    fig, axes = plt.subplots(1, len(names), figsize=figsize, squeeze=False)
+    fig = Figure(figsize=figsize)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(1, len(names), squeeze=False)
     for i in range(len(names)):
         img = imgs[i].permute(1, 2, 0)
         axes[0, i].imshow(img)
         axes[0, i].set_title(names[i])
         axes[0, i].axis("off")
-    buf = io.BytesIO()
-    fig.tight_layout()
-    plt.savefig(buf, format="png", bbox_inches="tight")
-    buf.seek(0)
-    image = ToTensor()(Image.open(buf))
+    with io.BytesIO() as buf:
+        fig.tight_layout()
+        fig.savefig(buf, format="png", bbox_inches="tight")
+        buf.seek(0)
+        with Image.open(buf) as image:
+            return ToTensor()(image)
 
-    plt.close()
 
-    return image
+def write_wav(path: Path, samples: NDArray, sample_rate: int | None) -> None:
+    """Encode a sample-first mono or multichannel signal as PCM WAV."""
+    if sample_rate is None or sample_rate <= 0:
+        raise ValueError("WAV logging requires a positive sample rate")
+    if samples.ndim not in (1, 2):
+        raise ValueError("Audio must have shape [samples] or [samples, channels]")
+    pcm = np.rint(np.clip(samples, -1, 1) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as output:
+        output.setparams(
+            (
+                1 if pcm.ndim == 1 else pcm.shape[1],
+                2,
+                sample_rate,
+                0,
+                "NONE",
+                "not compressed",
+            )
+        )
+        output.writeframes(pcm.tobytes())

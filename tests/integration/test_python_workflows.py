@@ -1,7 +1,8 @@
+import json
 import unittest
 from copy import deepcopy
 from importlib.util import find_spec
-from logging import getLogger
+from logging import Logger, getLogger
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -22,9 +23,50 @@ from src.experiments import (
 from src.experiments.evaluation import evaluate
 from src.trainer import Trainer
 from src.utils.io import ROOT_PATH, read_json
+from tests.support import RecordingWriter
 
 
 class ExperimentWorkflowTest(unittest.TestCase):
+    @unittest.skipUnless(find_spec("optuna"), "requires the tuning extra")
+    def test_persistent_study_keeps_journal_when_metric_reporting_fails(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "study"
+            experiment = OptunaExperiment(
+                self.training_recipe(),
+                self.evaluation_recipe(),
+                space={},
+                metric="MulticlassAccuracy",
+                direction="maximize",
+                n_trials=1,
+                output_dir=root,
+                study_writer_factory=RecordingWriter,
+            )
+
+            def run_candidate(
+                candidate: TrainExperiment,
+            ) -> ExperimentResult[nn.Module]:
+                candidate.selection_score = 0.5
+                return ExperimentResult(nn.Linear(1, 1), {})
+
+            with (
+                patch.object(
+                    TrainExperiment, "run", autospec=True, side_effect=run_candidate
+                ),
+                patch.object(
+                    RecordingWriter,
+                    "add_scalar",
+                    side_effect=OSError("tracking unavailable"),
+                ),
+                self.assertRaisesRegex(OSError, "tracking unavailable"),
+            ):
+                experiment.run()
+            journal = read_json(root / "study.json")
+            self.assertEqual(journal["best_trial"], 0)
+            (candidate,) = journal["trials"]
+            self.assertEqual(
+                (candidate["status"], candidate["score"]), ("complete", 0.5)
+            )
+
     def test_resuming_a_branch_finds_the_numbered_best_checkpoint(self) -> None:
         training = self.training_recipe("trainer.n_epochs=3", "trainer.save_period=1")
         with TemporaryDirectory() as directory:
@@ -51,6 +93,11 @@ class ExperimentWorkflowTest(unittest.TestCase):
             best = root / "checkpoint-epoch1.pth"
             self.assertEqual(experiment.checkpoint, best)
             self.assertEqual(experiment.selection_score, 0.8)
+            history = read_json(root / "plots" / "history.json")
+            self.assertEqual(
+                [record["validation"]["val_MulticlassAccuracy"] for record in history],
+                [0.8, 0.7, 0.6],
+            )
             state = torch.load(best, weights_only=False)["state_dict"]
             for name, value in result.model.state_dict().items():
                 torch.testing.assert_close(value, state[name])
@@ -237,11 +284,15 @@ class ExperimentWorkflowTest(unittest.TestCase):
         final_calls: list[nn.Module] = []
 
         def evaluate_winner(
-            config: DictConfig, *, model: nn.Module, splits: tuple[str, ...]
+            config: DictConfig,
+            *,
+            model: nn.Module,
+            splits: tuple[str, ...],
+            logger: Logger,
         ) -> dict[str, dict[str, float]]:
             self.assertEqual(splits, ("test",))
             final_calls.append(model)
-            return evaluate(config, model=model, splits=splits)
+            return evaluate(config, model=model, splits=splits, logger=logger)
 
         with TemporaryDirectory() as directory:
             experiment = OptunaExperiment(
@@ -329,6 +380,17 @@ class ExperimentWorkflowTest(unittest.TestCase):
                 ["failed", "failed", "complete"],
             )
             self.assertEqual(history["best_trial"], 2)
+            events = [
+                json.loads(line)
+                for line in (root / "events.jsonl").read_text().splitlines()
+            ]
+            interrupted = [
+                event for event in events if event["name"] == "trial.interrupted"
+            ]
+            (event,) = interrupted
+            self.assertEqual(event["fields"]["trial"], 3)
+            self.assertGreaterEqual(event["fields"]["elapsed_ms"], 0)
+            self.assertIn("KeyboardInterrupt", event["exception"])
 
     @unittest.skipUnless(find_spec("optuna"), "requires the tuning extra")
     def test_invalid_search_is_rejected_before_training(self) -> None:

@@ -1,15 +1,11 @@
-from collections.abc import Mapping, Sequence
-from datetime import datetime
+from collections.abc import Mapping
 from logging import Logger
-from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import pandas as pd
 from numpy.typing import NDArray
-from PIL.Image import Image
-from torch import Tensor
 
-from src.logger.abstract import BaseWriter
+from src.logger.abstract import BaseWriter, ImageData
 
 
 class CometMLWriter(BaseWriter):
@@ -55,10 +51,7 @@ class CometMLWriter(BaseWriter):
             comet_ml.login()
 
         self.run_id = run_id
-        self.step = 0
-        self.mode = ""
-        self.timer = datetime.now()
-        if project_config["trainer"].get("resume_from") is not None:
+        if project_config.get("trainer", {}).get("resume_from") is not None:
             resume_class = (
                 comet_ml.ExistingOfflineExperiment
                 if offline
@@ -92,174 +85,36 @@ class CometMLWriter(BaseWriter):
     def close(self) -> None:
         self.exp.end()
 
-    def set_step(self, step: int, mode: str = "train") -> None:
-        """
-        Define current step and mode for the tracker.
-
-        Calculates the difference between method calls to monitor
-        training/evaluation speed.
-
-        Args:
-            step (int): current step.
-            mode (str): current mode (partition name).
-        """
-        self.mode = mode
-        previous_step = self.step
-        self.step = step
-        if step == 0:
-            self.timer = datetime.now()
-        else:
-            duration = datetime.now() - self.timer
-            self.add_scalar(
-                "steps_per_sec", (self.step - previous_step) / duration.total_seconds()
-            )
-            self.timer = datetime.now()
-
-    def _object_name(self, object_name: str) -> str:
-        """
-        Update object_name (scalar, image, etc.) with the
-        current mode (partition name). Used to separate metrics
-        from different partitions.
-
-        Args:
-            object_name (str): current object name.
-        Returns:
-            object_name (str): updated object name.
-        """
-        return f"{object_name}_{self.mode}"
-
-    def add_checkpoint(self, checkpoint_path: str, save_dir: str) -> None:
-        """
-        Log checkpoints to the experiment tracker.
-
-        The checkpoints will be available in the Assets & Artifacts section
-        inside the models/checkpoints directory.
-
-        Args:
-            checkpoint_path (str): path to the checkpoint file.
-            save_dir (str): path to the dir, where checkpoint is saved.
-        """
+    def _write_checkpoint(self, checkpoint_path: str, save_dir: str) -> None:
         self.exp.log_model(
             name="checkpoints", file_or_folder=checkpoint_path, overwrite=True
         )
 
-    def add_scalar(self, scalar_name: str, scalar: float) -> None:
-        """
-        Log a scalar to the experiment tracker.
+    def _write_scalars(self, scalars: Mapping[str, float]) -> None:
+        self.exp.log_metrics(dict(scalars), step=self.step)
 
-        Args:
-            scalar_name (str): name of the scalar to use in the tracker.
-            scalar (float): value of the scalar.
-        """
-        self.exp.log_metrics(
-            {
-                self._object_name(scalar_name): scalar,
-            },
-            step=self.step,
-        )
+    def _write_image(self, name: str, image: ImageData) -> None:
+        self.exp.log_image(image_data=image, name=name, step=self.step)
 
-    def add_scalars(self, scalars: Mapping[str, float]) -> None:
-        """
-        Log several scalars to the experiment tracker.
-
-        Args:
-            scalars (dict): dict, containing scalar name and value.
-        """
-        self.exp.log_metrics(
-            {
-                self._object_name(scalar_name): scalar
-                for scalar_name, scalar in scalars.items()
-            },
-            step=self.step,
-        )
-
-    def add_image(
-        self, image_name: str, image: str | Path | Tensor | NDArray | Image
+    def _write_audio(
+        self, name: str, samples: NDArray, sample_rate: int | None
     ) -> None:
-        """
-        Log an image to the experiment tracker.
-
-        Args:
-            image_name (str): name of the image to use in the tracker.
-            image (Path | Tensor | ndarray | list[tuple] | Image): image
-                in the CometML-friendly format.
-        """
-        self.exp.log_image(
-            image_data=image, name=self._object_name(image_name), step=self.step
-        )
-
-    def add_audio(
-        self, audio_name: str, audio: Tensor, sample_rate: int | None = None
-    ) -> None:
-        """
-        Log an audio to the experiment tracker.
-
-        Args:
-            audio_name (str): name of the audio to use in the tracker.
-            audio (Path | ndarray): audio in the CometML-friendly format.
-            sample_rate (int): audio sample rate.
-        """
-        samples = audio.detach().cpu().numpy().T
         self.exp.log_audio(
-            file_name=self._object_name(audio_name),
-            audio_data=samples,
-            sample_rate=sample_rate,
-            step=self.step,
+            file_name=name, audio_data=samples, sample_rate=sample_rate, step=self.step
         )
 
-    def add_text(self, text_name: str, text: str) -> None:
-        """
-        Log text to the experiment tracker.
+    def _write_text(self, name: str, text: str) -> None:
+        self.exp.log_text(text=text, step=self.step, metadata={"name": name})
 
-        Args:
-            text_name (str): name of the text to use in the tracker.
-            text (str): text content.
-        """
-        self.exp.log_text(
-            text=text, step=self.step, metadata={"name": self._object_name(text_name)}
-        )
-
-    def add_histogram(
-        self, hist_name: str, values_for_hist: Tensor, bins: int | str | None = None
+    def _write_histogram(
+        self, name: str, values: NDArray, bins: int | str | None
     ) -> None:
-        """
-        Log histogram to the experiment tracker.
+        self.exp.log_histogram_3d(values=values, name=name, step=self.step)
 
-        Args:
-            hist_name (str): name of the histogram to use in the tracker.
-            values_for_hist (Tensor): array of values to calculate
-                histogram of.
-            bins (int | str): the definition of bins for the histogram.
-        """
-
-        values = values_for_hist.detach().cpu().numpy()
-
-        self.exp.log_histogram_3d(
-            values=values, name=self._object_name(hist_name), step=self.step
-        )
-
-    def add_table(self, table_name: str, table: pd.DataFrame) -> None:
-        """
-        Log table to the experiment tracker.
-
-        Args:
-            table_name (str): name of the table to use in the tracker.
-            table (DataFrame): table content.
-        """
+    def _write_table(self, name: str, table: pd.DataFrame) -> None:
         self.exp.set_step(self.step)
         self.exp.log_table(
-            filename=self._object_name(table_name) + ".csv",
+            filename=name + ".csv",
             tabular_data=table,
             headers=[str(column) for column in table.columns],
         )
-
-    def add_images(
-        self, image_names: Sequence[str], images: Sequence[Tensor]
-    ) -> NoReturn:
-        raise NotImplementedError()
-
-    def add_pr_curve(self, curve_name: str, curve: object) -> NoReturn:
-        raise NotImplementedError()
-
-    def add_embedding(self, embedding_name: str, embedding: Tensor) -> NoReturn:
-        raise NotImplementedError()

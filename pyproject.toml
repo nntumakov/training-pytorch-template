@@ -32,6 +32,11 @@ dev = [
 tuning = [
     "optuna>=4,<5",
 ]
+mlflow = [
+    "mlflow-skinny>=3.5,<4",
+    "alembic",
+    "sqlalchemy",
+]
 
 [tool.setuptools.packages.find]
 include = ["src", "src.*"]
@@ -51,3 +56,9 @@ include = ["src/experiments/tuning.py"]
 
 [tool.ty.overrides.analysis]
 allowed-unresolved-imports = ["optuna", "optuna.distributions"]
+
+[[tool.ty.overrides]]
+include = ["src/logger/mlflow.py", "tests/integration/test_mlflow_logger.py", "tests/e2e/test_cli_workflows.py"]
+
+[tool.ty.overrides.analysis]
+allowed-unresolved-imports = ["mlflow", "mlflow.entities", "mlflow.exceptions", "mlflow.tracking"]

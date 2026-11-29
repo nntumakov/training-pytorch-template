@@ -1,6 +1,8 @@
-from collections.abc import Iterable, Mapping
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import islice
-from logging import Logger
+from logging import WARNING, Logger, getLogger
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,17 +15,17 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from src.datasets.utils.collate import Batch
-from src.datasets.utils.core import BatchTransforms, inf_loop
+from src.datasets.utils.core import BatchTransforms, inf_loop, select_splits
 from src.logger import BaseWriter
+from src.logger.events import emit_event, run_stage
 from src.metrics import Metrics
 from src.metrics.tracker import BaseMetricTracker, MetricTracker
 from src.trainer.batch import prepare_batch
+from src.trainer.checkpoint import load_weights
 
 
-class BaseTrainer:
-    """
-    Base class for all trainers.
-    """
+class BaseTrainer(ABC):
+    """Run training and validation around a task-specific batch step."""
 
     def __init__(
         self,
@@ -124,49 +126,59 @@ class BaseTrainer:
             logs (dict): logs that contain the average loss and metric in
                 this epoch.
         """
-        self.is_train = True
-        self.model.train()
-        self.criterion.train()
-        self.train_metrics.reset()
-        self.writer.set_step((epoch - 1) * self.epoch_len)
-        self.writer.add_scalar("epoch", epoch)
-        for batch_idx, batch in enumerate(
-            tqdm(
-                islice(self.train_dataloader, self.epoch_len),
-                desc="train",
-                total=self.epoch_len,
-            )
-        ):
-            try:
-                batch = self._process_training_batch(
-                    batch,
-                    metrics=self.train_metrics,
+        with run_stage(self.logger, "epoch", epoch=epoch, batches=self.epoch_len):
+            self.is_train = True
+            self.model.train()
+            self.criterion.train()
+            self.train_metrics.reset()
+            self.writer.set_step((epoch - 1) * self.epoch_len)
+            self.writer.add_scalar("epoch", epoch)
+            for batch_idx, batch in enumerate(
+                tqdm(
+                    islice(self.train_dataloader, self.epoch_len),
+                    desc="train",
+                    disable=None,
+                    total=self.epoch_len,
                 )
-            except torch.cuda.OutOfMemoryError as e:
-                if self.skip_oom:
-                    self.logger.warning("OOM on batch. Skipping batch.")
-                    torch.cuda.empty_cache()
-                    continue
-                else:
-                    raise e
-
-            self.train_metrics.update("grad_norm", self._get_grad_norm())
-
-            if batch_idx % self.log_step == 0:
-                self.writer.set_step((epoch - 1) * self.epoch_len + batch_idx)
-                self.logger.debug(
-                    "Train Epoch: {} {} Loss: {:.6f}".format(
-                        epoch, self._progress(batch_idx), batch["loss"].item()
+            ):
+                try:
+                    batch = self._process_training_batch(
+                        batch,
+                        metrics=self.train_metrics,
                     )
-                )
-                self.writer.add_scalar(
-                    "learning rate", self.optimizer.param_groups[0]["lr"]
-                )
-                for name, value in self.train_metrics.result().items():
-                    self.writer.add_scalar(name, value)
-                self._log_batch(batch_idx, batch)
+                except torch.cuda.OutOfMemoryError as e:
+                    if self.skip_oom:
+                        emit_event(
+                            self.logger,
+                            "batch.skipped",
+                            level=WARNING,
+                            epoch=epoch,
+                            batch=batch_idx,
+                            reason="out_of_memory",
+                        )
+                        torch.cuda.empty_cache()
+                        continue
+                    else:
+                        raise e
 
-        return self.train_metrics.result()
+                self.train_metrics.update("grad_norm", self._get_grad_norm())
+
+                if batch_idx % self.log_step == 0:
+                    self.writer.set_step((epoch - 1) * self.epoch_len + batch_idx)
+                    self.logger.debug(
+                        "Train Epoch: {} {} Loss: {:.6f}".format(
+                            epoch, self._progress(batch_idx), batch["loss"].item()
+                        )
+                    )
+                    self.writer.add_scalar(
+                        "learning rate", self.optimizer.param_groups[0]["lr"]
+                    )
+                    for name, value in self.train_metrics.result().items():
+                        self.writer.add_scalar(name, value)
+                    self._log_batch(batch_idx, batch)
+
+            snapshot = self.train_metrics.result()
+            return snapshot
 
     def validate(self, epoch: int) -> dict[str, float]:
         return {
@@ -188,31 +200,35 @@ class BaseTrainer:
         Returns:
             logs (dict): logs that contain the information about evaluation.
         """
-        self.is_train = False
-        self.model.eval()
-        self.criterion.eval()
-        self.evaluation_metrics.reset()
-        last_batch: tuple[int, Batch] | None = None
-        with torch.no_grad():
-            for batch_idx, batch in tqdm(
-                enumerate(dataloader),
-                desc=part,
-                total=len(dataloader),
-            ):
-                batch = self._process_training_batch(
-                    batch,
-                    metrics=self.evaluation_metrics,
-                )
-                last_batch = batch_idx, batch
-            if last_batch is None:
-                raise ValueError(f"Validation split {part!r} contains no batches")
-            self.writer.set_step(epoch * self.epoch_len, part)
-            snapshot = self.evaluation_metrics.result()
-            for name, value in snapshot.items():
-                self.writer.add_scalar(name, value)
-            self._log_batch(*last_batch, part)
+        with run_stage(
+            self.logger, "validation", epoch=epoch, split=part, batches=len(dataloader)
+        ):
+            self.is_train = False
+            self.model.eval()
+            self.criterion.eval()
+            self.evaluation_metrics.reset()
+            last_batch: tuple[int, Batch] | None = None
+            with torch.no_grad():
+                for batch_idx, batch in tqdm(
+                    enumerate(dataloader),
+                    desc=part,
+                    disable=None,
+                    total=len(dataloader),
+                ):
+                    batch = self._process_training_batch(
+                        batch,
+                        metrics=self.evaluation_metrics,
+                    )
+                    last_batch = batch_idx, batch
+                if last_batch is None:
+                    raise ValueError(f"Validation split {part!r} contains no batches")
+                self.writer.set_step(epoch * self.epoch_len, part)
+                snapshot = self.evaluation_metrics.result()
+                for name, value in snapshot.items():
+                    self.writer.add_scalar(name, value)
+                self._log_batch(*last_batch, part)
 
-        return snapshot
+            return snapshot
 
     def prepare_batch(self, batch: Batch) -> Batch:
         return prepare_batch(
@@ -272,6 +288,7 @@ class BaseTrainer:
             total = n_samples
         return base.format(current, total, 100.0 * current / total)
 
+    @abstractmethod
     def _process_training_batch(
         self, batch: Batch, metrics: BaseMetricTracker
     ) -> Batch:
@@ -312,3 +329,127 @@ class BaseTrainer:
             self.optimizer.load_state_dict(state["optimizer"])
             if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
                 self.lr_scheduler.load_state_dict(state["lr_scheduler"])
+
+
+class BaseInferencer(ABC):
+    """Run partition-wise evaluation with a task-specific inference step."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        config: DictConfig,
+        device: str | torch.device,
+        dataloaders: Mapping[str, DataLoader[Batch]],
+        save_path: str | Path | None,
+        metrics: Metrics | None = None,
+        batch_transforms: BatchTransforms | None = None,
+        skip_model_load: bool = False,
+        *,
+        evaluation_metrics: BaseMetricTracker | None = None,
+        logger: Logger | None = None,
+        writer: BaseWriter | None = None,
+    ) -> None:
+        """Configure the model, partitions and tracker for evaluation."""
+        self.device_tensors: Sequence[str] = config.inferencer.device_tensors
+
+        self.device = device
+
+        self.model = model
+        self.logger = logger or getLogger(__name__)
+        self.writer = writer
+        self.batch_transforms = batch_transforms
+
+        self.evaluation_dataloaders = dict(dataloaders)
+
+        self.save_path = Path(save_path) if save_path is not None else None
+
+        if evaluation_metrics is None:
+            evaluation_metrics = MetricTracker(
+                metrics=metrics["inference"] if metrics is not None else (),
+            )
+        self.evaluation_metrics = evaluation_metrics
+
+        if not skip_model_load:
+            checkpoint = config.inferencer.get("from_pretrained")
+            source = str(checkpoint) if checkpoint is not None else None
+            with run_stage(self.logger, "weights", source=source):
+                if checkpoint is None:
+                    raise ValueError("Provide a checkpoint or set skip_model_load=True")
+                load_weights(model, checkpoint)
+
+    def run_inference(
+        self, splits: Sequence[str] | None = None
+    ) -> dict[str, dict[str, float]]:
+        selected = select_splits(self.evaluation_dataloaders, splits)
+        return {
+            part: self._inference_part(part, self.evaluation_dataloaders[part])
+            for part in selected
+        }
+
+    def prepare_batch(self, batch: Batch) -> Batch:
+        """Apply the configured device placement and inference transforms."""
+        return prepare_batch(
+            batch,
+            device=self.device,
+            device_tensors=self.device_tensors,
+            transforms=self.batch_transforms,
+            phase="inference",
+        )
+
+    @abstractmethod
+    def process_batch(
+        self,
+        batch_idx: int,
+        batch: Batch,
+        metrics: BaseMetricTracker | None,
+        part: str,
+        *,
+        sample_offset: int | None = None,
+    ) -> Batch:
+        """Infer, update metrics, and export the batch when configured.
+
+        The partition loop supplies the number of samples already exported.
+        Return the processed batch so the loop can advance the export offset.
+        """
+
+    def _prediction_count(self, batch: Batch) -> int:
+        """Return the count of exported samples from this processed batch."""
+        raise NotImplementedError("Override _prediction_count to export predictions")
+
+    def _inference_part(
+        self, part: str, dataloader: DataLoader[Batch]
+    ) -> dict[str, float]:
+        """Evaluate one partition and return its metric snapshot."""
+        with run_stage(
+            self.logger, "inference", split=part, batches=len(dataloader)
+        ) as outcome:
+            self.model.eval()
+            self.evaluation_metrics.reset()
+
+            if self.save_path is not None:
+                (self.save_path / part).mkdir(exist_ok=True, parents=True)
+
+            sample_offset = 0
+            with torch.no_grad():
+                for batch_idx, batch in tqdm(
+                    enumerate(dataloader),
+                    desc=part,
+                    disable=None,
+                    total=len(dataloader),
+                ):
+                    batch = self.process_batch(
+                        batch_idx=batch_idx,
+                        batch=batch,
+                        part=part,
+                        metrics=self.evaluation_metrics,
+                        sample_offset=sample_offset,
+                    )
+                    if self.save_path is not None:
+                        sample_offset += self._prediction_count(batch)
+
+            snapshot = self.evaluation_metrics.result()
+            if self.writer is not None:
+                self.writer.set_step(len(dataloader), part)
+                self.writer.add_scalars(snapshot)
+            outcome.update(exported=sample_offset, metrics=len(snapshot))
+            return snapshot

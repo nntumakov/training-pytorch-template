@@ -10,13 +10,33 @@ The default uv environment is `.venv/`. The `dev` extra installs the tools used 
 
 For a pip-based environment, create and activate a virtual environment with a supported Python and run `python -m pip install -e '.[dev]'` or `python -m pip install -e '.[dev,tuning]'`. Run the scripts and development tools with that environment active. Pip resolves dependencies from `pyproject.toml` independently of `uv.lock`.
 
-Hydra reads `configs/baseline.yaml` for training, `configs/inference.yaml` for inference, and `configs/tuning.yaml` for search. Use `-cn NAME` to select another top-level config and `group=name` or `key=value` to override settings.
+Hydra reads `configs/baseline.yaml` for `main.py` and training, `configs/inference.yaml` for inference, and `configs/tuning.yaml` for search. Use `-cn NAME` to select another top-level config and `group=name` or `key=value` to override settings.
 
 ```bash
 uv run --no-sync train.py --cfg job --resolve
 uv run --no-sync inference.py --cfg job --resolve
 uv run --no-sync tune.py --cfg job --resolve
 ```
+
+## Launch a configured experiment
+
+```bash
+uv run --no-sync main.py --cfg job --resolve
+uv run --no-sync main.py -cn tuning n_trials=2
+```
+
+To launch your own experiment, set `experiment._target_` in a Hydra recipe and
+select it with `main.py -cn NAME`. The target is a class or factory that accepts
+the composed `DictConfig` as its first argument and creates a `BaseExperiment`.
+Other keys under `experiment` are keyword arguments. The launcher calls
+`run()` and prints its metrics. Your experiment controls when it instantiates
+the other recipe nodes.
+
+Bundled recipes keep Hydra's configuration snapshot under `.hydra/`.
+Application diagnostics use stderr and, when a workflow has a run directory,
+`info.log`. A custom recipe can use the same Hydra setup by adding
+`override hydra/job_logging: none` and `override hydra/hydra_logging: stderr` to
+its defaults.
 
 ## Device selection
 
@@ -49,7 +69,7 @@ The synthetic data are suitable for checking wiring and execution. The random la
 
 ## Training and resuming
 
-The baseline runs on the automatically selected CPU or CUDA device and tracks results with W&B. Use `writer.mode=offline` for local W&B tracking or `writer.mode=disabled` for local text logs and checkpoints alone. Select Comet with `writer=cometml` and configure the backend credentials separately. `writer.log_checkpoints=true` enables artifact logging through the selected adapter. Give each run a distinct `writer.run_name`. Setting `trainer.override=true` replaces the existing directory for that name.
+The baseline runs on the automatically selected CPU or CUDA device and tracks results with W&B. Use `writer=local` to record metrics, plots, and artifacts on disk. The W&B and Comet presets compose a local logger with the selected backend. Set `writer.mode=offline` for W&B offline mode or `writer.mode=disabled` to leave only the local logger active in the W&B preset. Select Comet with `writer=cometml` and configure its credentials separately. `writer.log_checkpoints=true` enables artifact logging through the selected adapter. Give each run a distinct `writer.run_name`. Setting `trainer.override=true` replaces the existing directory for that name.
 
 The baseline evaluates `val` during training. It uses `val_MulticlassAccuracy` to pick `model_best.pth` and to count epochs without improvement. Numbered checkpoints are saved at `trainer.save_period`, on normal completion, and on early stopping. Each file is published atomically. Use a numbered checkpoint to continue from a particular saved epoch.
 
@@ -70,6 +90,50 @@ For transfer to a new run, give it a new name and use `+trainer.from_pretrained=
 - Use `'inferencer.splits=[test]'` to select a partition, `inferencer.save_path=null` for metrics only and `'metrics.inference=[]'` for export without metrics. The example exporter expects labels. Adapt the exporter for unlabeled data.
 - Use a fresh output path for each evaluation. Earlier files in reused output directories can outlive the latest inference pass.
 - For a combined evaluation of validation and test, use the default `datasets=example_eval`. For a real experiment, put the intended held-out splits in an evaluation config.
+- Pass `writer=local` or `writer=mlflow` to track standalone inference. Set `inferencer.log_dir` to override its default log directory under `saved/inference/<run_name>/`. Prediction export still uses `inferencer.save_path`.
+
+## Track a run with MLflow
+
+```bash
+uv sync --locked --extra dev --extra mlflow
+uv run --no-sync train.py writer=mlflow writer.run_name=mlflow-smoke \
+  datasets=example_onebatchtest trainer.device=cpu trainer.n_epochs=1 \
+  trainer.epoch_len=1 dataloader.num_workers=0 writer.log_checkpoints=true
+```
+
+Use `writer=mlflow` for MLflow and `writer=local` for local experiment output.
+Configure `ComposedLogger` with the destinations your run needs. With a local writer, look in
+`events.jsonl` for structured records including invocation and stage context.
+MLflow exposes those records under the run's `events/` artifacts.
+The workflow writes training checkpoints and `info.log` to its run directory.
+
+Set `writer.tracking_uri` or `MLFLOW_TRACKING_URI` to select the server. The fallback is the local SQLite database `mlflow.db`. Set `writer.experiment_name` to choose the experiment and `writer.artifact_location` to set the storage URI when creating it. The writer stores its association in `mlflow-run.json`, with additional tracking destinations or experiments recorded under `mlflow-runs/`. Resume reuses each association for its original destination and experiment.
+
+The extra installs the tracking client and the local SQLite dependencies. Use a separate MLflow server installation if you need its browser UI.
+
+In Python, build the composition inside a writer factory. The experiment owns
+the resulting writer through final evaluation. Pass the resolved configuration
+to MLflow to preserve the run association on resume.
+
+```python
+from src.experiments import TrainExperiment
+from src.logger import ComposedLogger, LocalLogger, MLflowLogger
+
+
+def create_writer(logger, project_config):
+    return ComposedLogger(
+        MLflowLogger(
+            logger,
+            project_config,
+            run_name=project_config["writer"]["run_name"],
+            run_id=project_config["writer"]["run_id"],
+        ),
+        LocalLogger(),
+    )
+
+
+result = TrainExperiment(config, writer_factory=create_writer).run()
+```
 
 ## Common settings
 

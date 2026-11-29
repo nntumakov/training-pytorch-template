@@ -6,6 +6,10 @@ defaults:
   - dataloader: example
   - transforms: example
   - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: stderr
+experiment:
+  _target_: src.experiments.TrainExperiment
 optimizer:
   _target_: torch.optim.Adam
   lr: 3e-4

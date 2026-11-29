@@ -6,6 +6,16 @@ Support a local PyTorch training run that can be configured, inspected, and resu
 
 ## Requirements
 
+### Requirement: Local training plots
+
+Completed training runs SHALL emit plots for available loss, quality metrics, learning rates, and gradient norms through the configured writer. A configured local logger SHALL publish PNGs with external tracking disabled. Checkpoints SHALL carry epoch history for plotting on resume.
+
+#### Scenario: Resume and redraw training plots
+
+- **WHEN** a run resumes from a checkpoint containing recorded epochs and completes another epoch
+- **THEN** the plots and stored history SHALL reflect the epochs from that checkpoint followed by the resumed epochs
+- **AND** the series SHALL exclude records from a later checkpoint that was never loaded
+
 ### Requirement: Configurable example training
 
 The training entry point SHALL compose the baseline through Hydra and support a synthetic CPU run with external experiment tracking disabled.

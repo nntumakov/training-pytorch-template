@@ -8,8 +8,10 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset
 from torchmetrics.classification import MulticlassAccuracy
 
+from src.datasets.utils.collate import Batch
 from src.metrics import ExampleMetric
-from src.trainer import Inferencer
+from src.metrics.tracker import BaseMetricTracker, MetricTracker
+from src.trainer import BaseInferencer, Inferencer
 from tests.support import IndexedExamples
 
 
@@ -34,6 +36,66 @@ class KnownPredictions(Dataset[dict[str, Tensor]]):
 
 
 class InferenceExportTest(unittest.TestCase):
+    def test_custom_inferencer_exports_without_classification_fields(self) -> None:
+        class Signals(Dataset[Batch]):
+            def __len__(self) -> int:
+                return 3
+
+            def __getitem__(self, index: int) -> Batch:
+                return {"signal": torch.tensor(float(index + 1))}
+
+        modes: list[tuple[bool, bool]] = []
+
+        class Scale(nn.Module):
+            def forward(self, signal: Tensor) -> Tensor:
+                modes.append((self.training, torch.is_grad_enabled()))
+                return signal * 2
+
+        class SignalInferencer(BaseInferencer):
+            def process_batch(
+                self,
+                batch_idx: int,
+                batch: Batch,
+                metrics: BaseMetricTracker | None,
+                part: str,
+                *,
+                sample_offset: int | None = None,
+            ) -> Batch:
+                batch = self.prepare_batch(batch)
+                estimates = self.model(batch["signal"])
+                batch["estimate"] = estimates
+                if metrics is not None:
+                    metrics.update("mean", estimates.mean(), n=len(estimates))
+                if self.save_path is not None:
+                    assert sample_offset is not None
+                    for index, estimate in enumerate(estimates, start=sample_offset):
+                        torch.save(estimate, self.save_path / part / f"{index}.pth")
+                return batch
+
+            def _prediction_count(self, batch: Batch) -> int:
+                return len(batch["estimate"])
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            loader = DataLoader(Signals(), batch_size=2)
+            runner = SignalInferencer(
+                model=Scale(),
+                config=OmegaConf.create({"inferencer": {"device_tensors": ["signal"]}}),
+                device="cpu",
+                dataloaders={"val": loader, "test": loader},
+                save_path=output,
+                skip_model_load=True,
+                evaluation_metrics=MetricTracker("mean"),
+            )
+            self.assertEqual(runner.run_inference(("test",)), {"test": {"mean": 4.0}})
+            self.assertEqual(modes, [(False, False), (False, False)])
+            self.assertEqual({path.name for path in output.iterdir()}, {"test"})
+            predictions = [
+                torch.load(path, weights_only=True).item()
+                for path in sorted((output / "test").iterdir())
+            ]
+            self.assertEqual(predictions, [2.0, 4.0, 6.0])
+
     def test_inference_exports_a_short_last_batch_without_overwriting(self) -> None:
         examples = IndexedExamples()
         config = OmegaConf.create(

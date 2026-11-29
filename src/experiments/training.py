@@ -1,11 +1,11 @@
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from copy import deepcopy
-from logging import DEBUG, INFO, Formatter, Logger, StreamHandler
-from logging.handlers import RotatingFileHandler
+from dataclasses import dataclass
+from logging import Logger
 from math import isfinite
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from hydra.utils import instantiate
@@ -14,34 +14,26 @@ from torch import nn
 from torch.optim import Optimizer
 
 from src.datasets.utils.core import get_dataloaders, select_splits
-from src.experiments.abstract import BaseExperiment
+from src.experiments.abstract import BaseExperiment, ExperimentResult
 from src.experiments.evaluation import evaluate, flatten_metrics, resolve_device
+from src.experiments.plots import EpochRecord, log_training_plots
 from src.logger import BaseWriter
+from src.logger.composed import WriterFactory
+from src.logger.events import EventValue, emit_event, run_stage
+from src.logger.runtime import run_file, run_logger, writer_session
 from src.trainer import BaseTrainer, Trainer
 from src.trainer.checkpoint import load_weights, write_checkpoint
 from src.utils.init import saving_init, set_random_seed
 from src.utils.io import ROOT_PATH
 
 
-@contextmanager
-def training_logger(directory: Path) -> Generator[Logger]:
-    logger = Logger("train", level=DEBUG)
-    file_handler = RotatingFileHandler(
-        directory / "info.log", maxBytes=10485760, backupCount=20, encoding="utf8"
-    )
-    file_handler.setFormatter(
-        Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-    )
-    file_handler.setLevel(INFO)
-    stream_handler = StreamHandler()
-    for handler in (file_handler, stream_handler):
-        logger.addHandler(handler)
-    try:
-        yield logger
-    finally:
-        for handler in (file_handler, stream_handler):
-            logger.removeHandler(handler)
-            handler.close()
+@dataclass(frozen=True)
+class _TrainingRun:
+    config: DictConfig
+    directory: Path
+    logger: Logger
+    writer: BaseWriter
+    monitor: tuple[str, str] | None
 
 
 class TrainExperiment(BaseExperiment[nn.Module]):
@@ -54,51 +46,84 @@ class TrainExperiment(BaseExperiment[nn.Module]):
         evaluation: DictConfig | None = None,
         final_splits: Sequence[str] | None = None,
         output_dir: Path | None = None,
+        writer_factory: WriterFactory | None = None,
+        log_context: Mapping[str, EventValue] | None = None,
     ) -> None:
         self.config = config
         self.evaluation = evaluation
         self.final_splits = tuple(final_splits) if final_splits is not None else None
         self.output_dir = output_dir
+        self.writer_factory = writer_factory
+        self.log_context = dict(log_context or {})
+        self._runtime: _TrainingRun | None = None
         self.checkpoint: Path | None = None
         self.selection_score: float | None = None
 
-    def _fit(self) -> nn.Module:
+    def run(self) -> ExperimentResult[nn.Module]:
+        """Keep the writer active through both stages of the experiment."""
         self.checkpoint = None
         self.selection_score = None
         config = deepcopy(self.config)
-        settings = config.trainer
-        resume_from = settings.get("resume_from")
-        from_pretrained = settings.get("from_pretrained")
-        if resume_from is not None and from_pretrained is not None:
-            raise ValueError("Use either resume_from or from_pretrained")
-        if settings.n_epochs < 1 or settings.save_period < 1:
-            raise ValueError("n_epochs and save_period must be positive")
-        if settings.get("epoch_len") is not None and settings.epoch_len < 1:
-            raise ValueError("epoch_len must be positive or null")
-        monitor = _monitor(settings.get("monitor", "off"))
+        context = dict(self.log_context)
+        with run_logger("train", context=context) as logger, ExitStack() as resources:
+            with run_stage(logger, "setup"):
+                settings = config.trainer
+                from_pretrained = settings.get("from_pretrained")
+                if (
+                    settings.get("resume_from") is not None
+                    and from_pretrained is not None
+                ):
+                    raise ValueError("Use either resume_from or from_pretrained")
+                if settings.n_epochs < 1 or settings.save_period < 1:
+                    raise ValueError("n_epochs and save_period must be positive")
+                if settings.get("epoch_len") is not None and settings.epoch_len < 1:
+                    raise ValueError("epoch_len must be positive or null")
+                monitor = _monitor(settings.get("monitor", "off"))
+                context["run"] = config.writer.run_name
+                directory = (
+                    self.output_dir
+                    or ROOT_PATH / settings.save_dir / config.writer.run_name
+                ).resolve()
+                saving_init(directory, config)
+                context["run_id"] = config.writer.run_id
+                resources.enter_context(run_file(logger, directory))
+                resolved = OmegaConf.to_container(config, resolve=True)
+                assert isinstance(resolved, dict)
+                writer: BaseWriter
+                if self.writer_factory is None:
+                    writer = instantiate(config.writer, logger, resolved)
+                else:
+                    writer = self.writer_factory(logger, cast(dict[str, Any], resolved))
+                resources.enter_context(writer_session(writer, logger, directory))
 
-        directory = (
-            self.output_dir or ROOT_PATH / settings.save_dir / config.writer.run_name
-        )
-        directory = directory.resolve()
-        saving_init(directory, config)
-        set_random_seed(settings.seed)
-        device = resolve_device(settings.device)
-        loaders, transforms = get_dataloaders(config, device)
-        model: nn.Module = instantiate(config.model)
-        model.to(device)
-        criterion: nn.Module = instantiate(config.loss_function)
-        criterion.to(device)
-        optimizer: Optimizer = instantiate(
-            config.optimizer, params=(p for p in model.parameters() if p.requires_grad)
-        )
-
-        with training_logger(directory) as logger:
-            logger.info(model)
-            writer: BaseWriter = instantiate(
-                config.writer, logger, OmegaConf.to_container(config, resolve=True)
-            )
+            self._runtime = _TrainingRun(config, directory, logger, writer, monitor)
             try:
+                with run_stage(logger, "experiment"):
+                    return super().run()
+            finally:
+                self._runtime = None
+
+    def _fit(self) -> nn.Module:
+        runtime = self._runtime
+        assert runtime is not None
+        config, logger, writer = runtime.config, runtime.logger, runtime.writer
+        settings = config.trainer
+        with run_stage(logger, "fit", device=settings.device) as fit:
+            device = resolve_device(settings.device)
+            fit["device"] = device
+            set_random_seed(settings.seed)
+            loaders, transforms = get_dataloaders(config, device, logger=logger)
+            with run_stage(logger, "model", device=device) as model_stage:
+                model: nn.Module = instantiate(config.model)
+                model.to(device)
+                model_stage["model"] = type(model).__name__
+                criterion: nn.Module = instantiate(config.loss_function)
+                criterion.to(device)
+                optimizer: Optimizer = instantiate(
+                    config.optimizer,
+                    params=(p for p in model.parameters() if p.requires_grad),
+                )
+                logger.debug("%s", model)
                 trainer = Trainer(
                     model=model,
                     criterion=criterion,
@@ -114,35 +139,32 @@ class TrainExperiment(BaseExperiment[nn.Module]):
                     batch_transforms=transforms,
                     skip_oom=settings.get("skip_oom", False),
                 )
-                if from_pretrained is not None:
+            if (from_pretrained := settings.get("from_pretrained")) is not None:
+                with run_stage(logger, "weights", source=str(from_pretrained)):
                     load_weights(model, from_pretrained)
-                self.checkpoint, self.selection_score = _train(
-                    trainer, directory, monitor
-                )
-            except BaseException:
-                try:
-                    writer.close()
-                except BaseException:
-                    logger.exception("Writer cleanup failed after training failed")
-                raise
-            else:
-                writer.close()
-        return model
+            self.checkpoint, self.selection_score = _train(
+                trainer, runtime.directory, runtime.monitor
+            )
+            return model
 
     def _evaluate(self, model: nn.Module) -> dict[str, float]:
+        assert self._runtime is not None
+        logger = self._runtime.logger
         config = self.evaluation
+        splits = self.final_splits
         if config is None:
-            config = deepcopy(self.config)
-            with open_dict(config):
-                config.inferencer = {
-                    "device": config.trainer.device,
-                    "device_tensors": list(config.trainer.device_tensors),
-                }
-            available = (split for split in config.datasets if split != "train")
-            splits = select_splits(available, self.final_splits)
-        else:
-            splits = self.final_splits
-        return flatten_metrics(evaluate(config, model=model, splits=splits))
+            with run_stage(logger, "evaluation.prepare"):
+                config = deepcopy(self.config)
+                with open_dict(config):
+                    config.inferencer = {
+                        "device": config.trainer.device,
+                        "device_tensors": list(config.trainer.device_tensors),
+                    }
+                available = (split for split in config.datasets if split != "train")
+                splits = select_splits(available, splits)
+        return flatten_metrics(
+            evaluate(config, model=model, splits=splits, logger=logger)
+        )
 
 
 def _monitor(value: str) -> tuple[str, str] | None:
@@ -192,11 +214,23 @@ def _train(
     best = 0.0 if monitor is None else float("inf" if monitor[0] == "min" else "-inf")
     start = 1
     latest: Path | None = None
+    history: list[EpochRecord] = []
     if (resume_from := settings.get("resume_from")) is not None:
         latest = directory / resume_from
-        state = _restore(trainer, latest)
+        with run_stage(trainer.logger, "checkpoint.restore", checkpoint=str(latest)):
+            state = _restore(trainer, latest)
         start = state["epoch"] + 1
-        trainer.logger.info("Resume training from epoch %d", start)
+        history = [
+            record
+            for record in state.get("epoch_history", ())
+            if record["epoch"] < start
+        ]
+        emit_event(
+            trainer.logger,
+            "fit.resumed",
+            start_epoch=start,
+            checkpoint=str(latest),
+        )
         if (
             monitor is not None
             and _monitor(state["config"]["trainer"].get("monitor", "off")) == monitor
@@ -235,7 +269,23 @@ def _train(
 
     patience = settings.get("early_stop", 0)
     for epoch in range(start, settings.n_epochs + 1):
-        logs = {**trainer.train_epoch(epoch), **trainer.validate(epoch)}
+        training = trainer.train_epoch(epoch)
+        validation = trainer.validate(epoch)
+        logs = {**training, **validation}
+        history.append(
+            {
+                "epoch": epoch,
+                "training": {
+                    name: value for name, value in training.items() if isfinite(value)
+                },
+                "validation": {
+                    name: value for name, value in validation.items() if isfinite(value)
+                },
+                "learning_rates": [
+                    float(group["lr"]) for group in trainer.optimizer.param_groups
+                ],
+            }
+        )
         trainer.logger.info("Epoch %d: %s", epoch, logs)
         improved = False
         if monitor is not None:
@@ -263,6 +313,7 @@ def _train(
                 "monitor_best": best,
                 "not_improved_count": stale,
                 "best_epoch": best_epoch,
+                "epoch_history": history,
                 "config": config,
             }
             paths = []
@@ -273,16 +324,47 @@ def _train(
                 latest = directory / f"checkpoint-epoch{epoch}.pth"
                 paths.append(latest)
             for path in paths:
-                write_checkpoint(checkpoint, path)
-                trainer.logger.info("Saved checkpoint: %s", path)
+                with run_stage(
+                    trainer.logger,
+                    "checkpoint.write",
+                    epoch=epoch,
+                    checkpoint=path.name,
+                ):
+                    write_checkpoint(checkpoint, path)
+                emit_event(
+                    trainer.logger,
+                    "checkpoint.saved",
+                    epoch=epoch,
+                    checkpoint=path.name,
+                )
             if config.writer.log_checkpoints:
                 for path in paths:
                     trainer.writer.add_checkpoint(str(path), str(directory.parent))
         if stop:
+            emit_event(trainer.logger, "fit.early_stop", epoch=epoch, patience=patience)
             break
 
+    if history:
+        add_json = getattr(trainer.writer, "add_json", None)
+        if add_json is not None:
+            add_json("plots/history", history)
+        if hasattr(trainer.writer, "add_plot"):
+            log_training_plots(
+                trainer.writer,
+                history,
+                loss_names=config.writer.loss_names,
+                validation_splits=tuple(trainer.evaluation_dataloaders),
+            )
+
     if monitor is not None and selected is not None:
-        load_weights(trainer.model, selected)
+        with run_stage(trainer.logger, "weights", source=str(selected)):
+            load_weights(trainer.model, selected)
+        emit_event(
+            trainer.logger,
+            "checkpoint.selected",
+            checkpoint=selected.name,
+        )
         return selected, best
     assert latest is not None
+    emit_event(trainer.logger, "checkpoint.selected", checkpoint=latest.name)
     return latest, None

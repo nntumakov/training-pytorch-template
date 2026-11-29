@@ -6,9 +6,37 @@ Give template users stable extension points for logging, model and loss modules,
 
 ## Requirements
 
+### Requirement: Separate training and inference abstractions
+
+The template SHALL expose separate abstract training and inference loops that require a task-specific batch step. The bundled trainer and inferencer SHALL implement these contracts for the existing classification recipe.
+
+#### Scenario: Extend standalone inference for a different task
+
+- **WHEN** a custom inference step evaluates data with task-defined batch fields and exports predictions
+- **THEN** the shared loop SHALL apply the selected split and inference mode
+- **AND** the output offsets SHALL advance by the task's reported prediction counts
+
 ### Requirement: Experiment writer lifecycle
 
 The training runtime SHALL use a shared writer contract for setting the step and phase, recording scalar metrics and checkpoints, and closing the run. The existing W&B and Comet ML writers SHALL implement that contract.
+
+#### Scenario: Configure local and remote destinations explicitly
+
+- **WHEN** a recipe selects a local logger or a composition that includes one
+- **THEN** the local logger SHALL persist scalar events, media, figures and structured artifacts to its output directory
+- **AND** the composition SHALL deliver supported events to each configured child and close each acquired child exactly once
+
+#### Scenario: Select a writer with no local destination
+
+- **WHEN** the experiment uses a remote or custom writer without a local logger
+- **THEN** the experiment SHALL emit events through that writer
+- **AND** the experiment SHALL leave local log artifacts to the configured destinations
+
+#### Scenario: Log the same media with different adapters
+
+- **WHEN** a writer receives named scalars or media at a configured step and phase
+- **THEN** the shared writer implementation SHALL apply namespacing and prepare image, audio, histogram, text and table payloads for supported backend operations
+- **AND** adapters SHALL dispatch the prepared data through their SDK
 
 #### Scenario: Use another writer
 - **WHEN** a recipe supplies a writer implementing the shared contract
