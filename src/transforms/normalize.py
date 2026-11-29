@@ -1,5 +1,4 @@
-import torch
-from torch import nn
+from torch import Tensor, nn
 
 
 class Normalize1D(nn.Module):
@@ -8,7 +7,7 @@ class Normalize1D(nn.Module):
     Used as an example of a batch transform.
     """
 
-    def __init__(self, mean, std):
+    def __init__(self, mean: float, std: float) -> None:
         """
         Args:
             mean (float): mean used in the normalization.
@@ -19,7 +18,7 @@ class Normalize1D(nn.Module):
         self.mean = mean
         self.std = std
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         """
         Args:
             x (Tensor): input tensor.

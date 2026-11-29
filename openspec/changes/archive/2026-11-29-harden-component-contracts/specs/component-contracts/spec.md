@@ -1,0 +1,100 @@
+# Component contracts
+
+## Purpose
+
+Give template users stable extension points for logging, model and loss modules, and metric aggregation across training and inference.
+
+## ADDED Requirements
+
+### Requirement: Experiment writer lifecycle
+
+The training runtime SHALL use a shared writer contract for setting the step and phase, recording scalar metrics and checkpoints, and closing the run. The existing W&B and Comet ML writers SHALL implement that contract.
+
+#### Scenario: Use another writer
+- **WHEN** a recipe supplies a writer implementing the shared contract
+- **THEN** training SHALL report steps and scalars, use that writer for checkpoint logging when enabled, and close it after success or failure
+- **AND** the runtime SHALL require only the shared writer operations after construction
+
+#### Scenario: Publish a checkpoint locally
+- **WHEN** training writes a checkpoint
+- **THEN** the checkpoint SHALL exist before the writer receives its path
+- **AND** disabling checkpoint uploads SHALL preserve local checkpoint creation and skip writer uploads
+
+#### Scenario: Release a writer when setup or training fails
+- **WHEN** an acquired writer has to close after setup or training fails
+- **THEN** it SHALL close once and the original failure SHALL reach the caller even if cleanup also fails
+
+#### Scenario: A successful fit cannot close its writer
+- **WHEN** fitting succeeds but closing the writer fails
+- **THEN** the experiment SHALL report the close failure to the caller
+
+#### Scenario: Disable W&B in a notebook
+- **WHEN** a training recipe disables W&B while the caller has an active W&B run
+- **THEN** the caller's active run SHALL remain available after training finishes
+
+### Requirement: Model and loss extension points
+
+The template SHALL expose separate abstract PyTorch modules for models and losses. Each SHALL support task-defined forward arguments and named tensor outputs. A loss used with the example trainer SHALL provide the differentiable total under `loss`.
+
+#### Scenario: Use a model and loss with custom batch fields
+- **WHEN** a task provides model and loss subclasses using its own named inputs and tensor outputs
+- **THEN** those modules SHALL participate in ordinary PyTorch device movement, backpropagation, and state serialization
+- **AND** the trainer SHALL consume their named outputs through the existing batch contract
+
+#### Scenario: Use an existing PyTorch module
+- **WHEN** a recipe supplies a plain PyTorch module that satisfies the batch contract
+- **THEN** training and inference SHALL accept the module without requiring template inheritance
+
+#### Scenario: Load the baseline checkpoint after migration
+- **WHEN** an existing recipe loads baseline weights saved before the base classes were added
+- **THEN** the unchanged model target SHALL load its state dictionary in strict mode
+- **AND** the existing training checkpoint SHALL remain usable for completed-epoch resume
+
+### Requirement: Metric tracker aggregation contract
+
+Training and inference SHALL use a common metric tracker interface for named scalar updates, batch updates, reset, and result access. The default tracker SHALL preserve weighted scalar means, per-batch metric means, and partition-wide computation for stateful metrics.
+
+#### Scenario: Evaluate two partitions of uneven batches
+- **WHEN** the tracker receives weighted scalar updates and stateful metric updates over uneven batches
+- **THEN** it SHALL expose the weighted scalar mean and the metric computed over the whole partition
+- **AND** a reset SHALL clear accumulated scalars and metric state before the next partition
+
+#### Scenario: Query the registered results
+- **WHEN** the caller requests the names, a single average, or a snapshot of results
+- **THEN** it SHALL receive standard Python names and scalar values through the public interface
+- **AND** a previously returned snapshot SHALL stay unchanged after subsequent updates
+
+#### Scenario: Compare scalar and batch reductions
+- **WHEN** scalar values 1 and 3 have respective weights 2 and 1, and an ordinary batch metric reports values 1 and 3 for those batches
+- **THEN** the scalar mean SHALL be 5/3 and the ordinary metric mean SHALL be 2
+
+#### Scenario: Invalid metric updates
+- **WHEN** a scalar update targets an unregistered name, supplies an invalid weight, or contains a tensor with other than one element
+- **THEN** the tracker SHALL raise `KeyError` for an unknown name or `ValueError` for a bad weight or element count
+- **AND** the rejected update SHALL leave the previous result intact
+
+#### Scenario: A stateful metric receives a direct scalar update
+- **WHEN** a caller tries to write a scalar into a registered partition metric
+- **THEN** the tracker SHALL raise `ValueError` and retain that metric's state
+
+#### Scenario: Report a completed validation partition
+- **WHEN** validation completes and reports its metrics
+- **THEN** logging and the returned metrics SHALL use the same snapshot
+
+### Requirement: Python explanation style
+
+First-party Python code SHALL use docstrings or developer documentation for explanations. A source check SHALL reject ordinary comments and commented-out code in package sources, entry points, and tests. It SHALL accept standard Python headers and the documented tool directives.
+
+#### Scenario: Check a new Python file
+- **WHEN** a new source file contains a trailing explanation and a hash inside a docstring
+- **THEN** the check SHALL report the trailing comment with its path and line
+- **AND** it SHALL accept the hash inside the docstring
+
+### Requirement: Discoverable component and workflow tests
+
+The automated CPU suite SHALL preserve the existing behavior regressions and discover component and workflow tests with the standard unittest command. Only tests that require Optuna SHALL be skipped when the tuning extra is absent.
+
+#### Scenario: Verify CLI and Python equivalence
+- **WHEN** the suite runs equivalent seeded recipes through the CLI and Python entry points
+- **THEN** it SHALL compare model weights and relevant evaluation metrics and check emitted checkpoint and prediction artifacts
+- **AND** the profile with the tuning extra SHALL verify study selection and journal output

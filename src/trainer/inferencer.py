@@ -1,30 +1,36 @@
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
 import torch
+from omegaconf import DictConfig
+from torch import nn
+from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from src.metrics.tracker import MetricTracker
-from src.trainer.base_trainer import BaseTrainer
+from src.datasets.utils.collate import Batch
+from src.datasets.utils.core import BatchTransforms, select_splits
+from src.metrics import Metrics
+from src.metrics.tracker import BaseMetricTracker, MetricTracker
+from src.trainer.batch import prepare_batch
+from src.trainer.checkpoint import load_weights
 
 
-class Inferencer(BaseTrainer):
-    """
-    Inferencer (Like Trainer but for Inference) class
-
-    The class is used to process data without
-    the need of optimizers, writers, etc.
-    Required to evaluate the model on the dataset, save predictions, etc.
-    """
+class Inferencer:
+    """Evaluate a fitted model and optionally export predictions."""
 
     def __init__(
         self,
-        model,
-        config,
-        device,
-        dataloaders,
-        save_path,
-        metrics=None,
-        batch_transforms=None,
-        skip_model_load=False,
-    ):
+        model: nn.Module,
+        config: DictConfig,
+        device: str | torch.device,
+        dataloaders: Mapping[str, DataLoader[Batch]],
+        save_path: str | Path | None,
+        metrics: Metrics | None = None,
+        batch_transforms: BatchTransforms | None = None,
+        skip_model_load: bool = False,
+        *,
+        evaluation_metrics: BaseMetricTracker | None = None,
+    ) -> None:
         """
         Initialize the Inferencer.
 
@@ -46,55 +52,49 @@ class Inferencer(BaseTrainer):
                 pre-trained checkpoint path. Set this argument to True if
                 the model desirable weights are defined outside of the
                 Inferencer Class.
+            evaluation_metrics: tracker reset before each inference partition.
         """
-        assert (
-            skip_model_load or config.inferencer.get("from_pretrained") is not None
-        ), "Provide checkpoint or set skip_model_load=True"
-
-        self.config = config
-        self.cfg_trainer = self.config.inferencer
+        self.device_tensors: Sequence[str] = config.inferencer.device_tensors
 
         self.device = device
 
         self.model = model
         self.batch_transforms = batch_transforms
 
-        # define dataloaders
         self.evaluation_dataloaders = {k: v for k, v in dataloaders.items()}
 
-        # path definition
+        self.save_path = Path(save_path) if save_path is not None else None
 
-        self.save_path = save_path
-
-        # define metrics
-        self.metrics = metrics
-        if self.metrics is not None:
-            self.evaluation_metrics = MetricTracker(
-                *[m.name for m in self.metrics["inference"]],
-                writer=None,
+        if evaluation_metrics is None:
+            evaluation_metrics = MetricTracker(
+                metrics=metrics["inference"] if metrics is not None else (),
             )
-        else:
-            self.evaluation_metrics = None
+        self.evaluation_metrics = evaluation_metrics
 
         if not skip_model_load:
-            # init model
-            self._from_pretrained(config.inferencer.get("from_pretrained"))
+            checkpoint = config.inferencer.get("from_pretrained")
+            if checkpoint is None:
+                raise ValueError("Provide a checkpoint or set skip_model_load=True")
+            load_weights(model, checkpoint)
 
-    def run_inference(self):
-        """
-        Run inference on each partition.
+    def run_inference(
+        self, splits: Sequence[str] | None = None
+    ) -> dict[str, dict[str, float]]:
+        selected = select_splits(self.evaluation_dataloaders, splits)
+        return {
+            part: self._inference_part(part, self.evaluation_dataloaders[part])
+            for part in selected
+        }
 
-        Returns:
-            part_logs (dict): part_logs[part_name] contains logs
-                for the part_name partition.
-        """
-        part_logs = {}
-        for part, dataloader in self.evaluation_dataloaders.items():
-            logs = self._inference_part(part, dataloader)
-            part_logs[part] = logs
-        return part_logs
-
-    def process_batch(self, batch_idx, batch, metrics, part):
+    def process_batch(
+        self,
+        batch_idx: int,
+        batch: Batch,
+        metrics: BaseMetricTracker | None,
+        part: str,
+        *,
+        sample_offset: int | None = None,
+    ) -> Batch:
         """
         Run batch through the model, compute metrics, and
         save predictions to disk.
@@ -106,53 +106,51 @@ class Inferencer(BaseTrainer):
             batch_idx (int): the index of the current batch.
             batch (dict): dict-based batch containing the data from
                 the dataloader.
-            metrics (MetricTracker): MetricTracker object that computes
+            metrics (BaseMetricTracker): MetricTracker object that computes
                 and aggregates the metrics. The metrics depend on the type
                 of the partition (train or inference).
             part (str): name of the partition. Used to define proper saving
                 directory.
+            sample_offset (int | None): number of predictions already exported
+                in this partition. Required for custom batch samplers.
         Returns:
             batch (dict): dict-based batch containing the data from
                 the dataloader (possibly transformed via batch transform)
                 and model outputs.
         """
-        batch = self.move_batch_to_device(batch)
-        batch = self.transform_batch(batch)  # transform batch on device -- faster
+        batch = prepare_batch(
+            batch,
+            device=self.device,
+            device_tensors=self.device_tensors,
+            transforms=self.batch_transforms,
+            phase="inference",
+        )
 
         outputs = self.model(**batch)
         batch.update(outputs)
 
         if metrics is not None:
-            for met in self.metrics["inference"]:
-                metrics.update(met.name, met(**batch))
+            metrics.update_batch(batch)
 
-        # Some saving logic. This is an example
-        # Use if you need to save predictions on disk
-
-        batch_size = batch["logits"].shape[0]
-        current_id = batch_idx * batch_size
-
-        for i in range(batch_size):
-            # clone because of
-            # https://github.com/pytorch/pytorch/issues/1995
-            logits = batch["logits"][i].clone()
-            label = batch["labels"][i].clone()
-            pred_label = logits.argmax(dim=-1)
-
-            output_id = current_id + i
-
-            output = {
-                "pred_label": pred_label,
-                "label": label,
-            }
-
-            if self.save_path is not None:
-                # you can use safetensors or other lib here
+        if self.save_path is not None:
+            predictions = batch["logits"].argmax(dim=-1).cpu()
+            labels = batch["labels"].detach().cpu()
+            if sample_offset is None:
+                batch_size = self.evaluation_dataloaders[part].batch_size
+                if batch_size is None:
+                    raise ValueError("Provide sample_offset for a custom batch sampler")
+                sample_offset = batch_idx * batch_size
+            for output_id, (prediction, label) in enumerate(
+                zip(predictions, labels, strict=True), start=sample_offset
+            ):
+                output = {"pred_label": prediction.clone(), "label": label.clone()}
                 torch.save(output, self.save_path / part / f"output_{output_id}.pth")
 
         return batch
 
-    def _inference_part(self, part, dataloader):
+    def _inference_part(
+        self, part: str, dataloader: DataLoader[Batch]
+    ) -> dict[str, float]:
         """
         Run inference on a given partition and save predictions
 
@@ -163,15 +161,14 @@ class Inferencer(BaseTrainer):
             logs (dict): metrics, calculated on the partition.
         """
 
-        self.is_train = False
         self.model.eval()
 
         self.evaluation_metrics.reset()
 
-        # create Save dir
         if self.save_path is not None:
             (self.save_path / part).mkdir(exist_ok=True, parents=True)
 
+        sample_offset = 0
         with torch.no_grad():
             for batch_idx, batch in tqdm(
                 enumerate(dataloader),
@@ -183,6 +180,9 @@ class Inferencer(BaseTrainer):
                     batch=batch,
                     part=part,
                     metrics=self.evaluation_metrics,
+                    sample_offset=sample_offset,
                 )
+                if self.save_path is not None:
+                    sample_offset += batch["logits"].shape[0]
 
         return self.evaluation_metrics.result()

@@ -1,27 +1,37 @@
 import torch
+from torchmetrics import Metric
 
-from src.metrics.base_metric import BaseMetric
+from src.metrics.abstract import PartitionMetric
 
 
-class ExampleMetric(BaseMetric):
-    def __init__(self, metric, device, *args, **kwargs):
+class ExampleMetric(PartitionMetric):
+    def __init__(
+        self,
+        metric: Metric,
+        device: str | torch.device,
+        name: str | None = None,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
         """
         Example of a nested metric class. Applies metric function
         object (for example, from TorchMetrics) on tensors.
 
-        Notice that you can define your own metric calculation functions
-        inside the '__call__' method.
+        Implement update, compute and reset to customize the result reported
+        across a partition. The callable supports direct batch evaluation.
 
         Args:
             metric (Callable): function to calculate metrics.
             device (str): device for the metric calculation (and tensors).
         """
-        super().__init__(*args, **kwargs)
+        super().__init__(name, *args, **kwargs)
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.metric = metric.to(device)
 
-    def __call__(self, logits: torch.Tensor, labels: torch.Tensor, **kwargs):
+    def __call__(
+        self, logits: torch.Tensor, labels: torch.Tensor, **kwargs: object
+    ) -> torch.Tensor:
         """
         Metric calculation logic.
 
@@ -33,3 +43,12 @@ class ExampleMetric(BaseMetric):
         """
         classes = logits.argmax(dim=-1)
         return self.metric(classes, labels)
+
+    def update(self, **batch: torch.Tensor) -> None:
+        self.metric.update(batch["logits"].argmax(dim=-1), batch["labels"])
+
+    def compute(self) -> torch.Tensor:
+        return self.metric.compute()
+
+    def reset(self) -> None:
+        self.metric.reset()

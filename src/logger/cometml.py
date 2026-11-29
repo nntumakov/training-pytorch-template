@@ -1,10 +1,18 @@
+from collections.abc import Mapping, Sequence
 from datetime import datetime
+from logging import Logger
+from pathlib import Path
+from typing import Any, NoReturn
 
-import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
+from PIL.Image import Image
+from torch import Tensor
+
+from src.logger.abstract import BaseWriter
 
 
-class CometMLWriter:
+class CometMLWriter(BaseWriter):
     """
     Class for experiment tracking via CometML.
 
@@ -13,17 +21,17 @@ class CometMLWriter:
 
     def __init__(
         self,
-        logger,
-        project_config,
-        project_name,
-        workspace=None,
-        run_id=None,
-        run_name=None,
-        mode="online",
-        **kwargs,
-    ):
+        logger: Logger,
+        project_config: dict[str, Any],
+        project_name: str,
+        workspace: str | None = None,
+        run_id: str | None = None,
+        run_name: str | None = None,
+        mode: str = "online",
+        **kwargs: Any,
+    ) -> None:
         """
-        API key is expected to be provided by the user in the terminal.
+        Online mode authenticates through the SDK. Offline mode creates a local run.
 
         Args:
             logger (Logger): logger that logs output.
@@ -39,52 +47,52 @@ class CometMLWriter:
         """
         try:
             import comet_ml
+        except ImportError as error:
+            raise ImportError("Install comet-ml to use CometMLWriter") from error
 
+        offline = mode == "offline"
+        if not offline:
             comet_ml.login()
 
-            self.run_id = run_id
-
-            resume = False
-            if project_config["trainer"].get("resume_from") is not None:
-                resume = True
-
-            if resume:
-                if mode == "offline":
-                    exp_class = comet_ml.ExistingOfflineExperiment
-                else:
-                    exp_class = comet_ml.ExistingExperiment
-
-                self.exp = exp_class(experiment_key=self.run_id)
-            else:
-                if mode == "offline":
-                    exp_class = comet_ml.OfflineExperiment
-                else:
-                    exp_class = comet_ml.Experiment
-
-                self.exp = exp_class(
-                    project_name=project_name,
-                    workspace=workspace,
-                    experiment_key=self.run_id,
-                    log_code=kwargs.get("log_code", False),
-                    log_graph=kwargs.get("log_graph", False),
-                    auto_metric_logging=kwargs.get("auto_metric_logging", False),
-                    auto_param_logging=kwargs.get("auto_param_logging", False),
-                )
-                self.exp.set_name(run_name)
-                self.exp.log_parameters(parameters=project_config)
-
-            self.comel_ml = comet_ml
-
-        except ImportError:
-            logger.warning("For use comet_ml install it via \n\t pip install comet_ml")
-
+        self.run_id = run_id
         self.step = 0
-        # the mode is usually equal to the current partition name
-        # used to separate Partition1 and Partition2 metrics
         self.mode = ""
         self.timer = datetime.now()
+        if project_config["trainer"].get("resume_from") is not None:
+            resume_class = (
+                comet_ml.ExistingOfflineExperiment
+                if offline
+                else comet_ml.ExistingExperiment
+            )
+            self.exp = resume_class(experiment_key=self.run_id)
+        else:
+            experiment_class = (
+                comet_ml.OfflineExperiment if offline else comet_ml.Experiment
+            )
+            self.exp = experiment_class(
+                project_name=project_name,
+                workspace=workspace,
+                experiment_key=self.run_id,
+                log_code=kwargs.get("log_code", False),
+                log_graph=kwargs.get("log_graph", False),
+                auto_metric_logging=kwargs.get("auto_metric_logging", False),
+                auto_param_logging=kwargs.get("auto_param_logging", False),
+            )
+            try:
+                if run_name is not None:
+                    self.exp.set_name(run_name)
+                self.exp.log_parameters(parameters=project_config)
+            except BaseException:
+                try:
+                    self.exp.end()
+                except BaseException:
+                    logger.exception("Comet cleanup failed after setup failed")
+                raise
 
-    def set_step(self, step, mode="train"):
+    def close(self) -> None:
+        self.exp.end()
+
+    def set_step(self, step: int, mode: str = "train") -> None:
         """
         Define current step and mode for the tracker.
 
@@ -107,7 +115,7 @@ class CometMLWriter:
             )
             self.timer = datetime.now()
 
-    def _object_name(self, object_name):
+    def _object_name(self, object_name: str) -> str:
         """
         Update object_name (scalar, image, etc.) with the
         current mode (partition name). Used to separate metrics
@@ -120,7 +128,7 @@ class CometMLWriter:
         """
         return f"{object_name}_{self.mode}"
 
-    def add_checkpoint(self, checkpoint_path, save_dir):
+    def add_checkpoint(self, checkpoint_path: str, save_dir: str) -> None:
         """
         Log checkpoints to the experiment tracker.
 
@@ -131,13 +139,11 @@ class CometMLWriter:
             checkpoint_path (str): path to the checkpoint file.
             save_dir (str): path to the dir, where checkpoint is saved.
         """
-        # For comet, save dir is not required
-        # It is kept for consistency with WandB
         self.exp.log_model(
             name="checkpoints", file_or_folder=checkpoint_path, overwrite=True
         )
 
-    def add_scalar(self, scalar_name, scalar):
+    def add_scalar(self, scalar_name: str, scalar: float) -> None:
         """
         Log a scalar to the experiment tracker.
 
@@ -152,7 +158,7 @@ class CometMLWriter:
             step=self.step,
         )
 
-    def add_scalars(self, scalars):
+    def add_scalars(self, scalars: Mapping[str, float]) -> None:
         """
         Log several scalars to the experiment tracker.
 
@@ -167,7 +173,9 @@ class CometMLWriter:
             step=self.step,
         )
 
-    def add_image(self, image_name, image):
+    def add_image(
+        self, image_name: str, image: str | Path | Tensor | NDArray | Image
+    ) -> None:
         """
         Log an image to the experiment tracker.
 
@@ -180,7 +188,9 @@ class CometMLWriter:
             image_data=image, name=self._object_name(image_name), step=self.step
         )
 
-    def add_audio(self, audio_name, audio, sample_rate=None):
+    def add_audio(
+        self, audio_name: str, audio: Tensor, sample_rate: int | None = None
+    ) -> None:
         """
         Log an audio to the experiment tracker.
 
@@ -189,15 +199,15 @@ class CometMLWriter:
             audio (Path | ndarray): audio in the CometML-friendly format.
             sample_rate (int): audio sample rate.
         """
-        audio = audio.detach().cpu().numpy().T
+        samples = audio.detach().cpu().numpy().T
         self.exp.log_audio(
             file_name=self._object_name(audio_name),
-            audio_data=audio,
+            audio_data=samples,
             sample_rate=sample_rate,
             step=self.step,
         )
 
-    def add_text(self, text_name, text):
+    def add_text(self, text_name: str, text: str) -> None:
         """
         Log text to the experiment tracker.
 
@@ -209,7 +219,9 @@ class CometMLWriter:
             text=text, step=self.step, metadata={"name": self._object_name(text_name)}
         )
 
-    def add_histogram(self, hist_name, values_for_hist, bins=None):
+    def add_histogram(
+        self, hist_name: str, values_for_hist: Tensor, bins: int | str | None = None
+    ) -> None:
         """
         Log histogram to the experiment tracker.
 
@@ -219,20 +231,14 @@ class CometMLWriter:
                 histogram of.
             bins (int | str): the definition of bins for the histogram.
         """
-        # For comet, bins argument is not required
-        # It is kept for consistency with WandB
 
-        values_for_hist = values_for_hist.detach().cpu().numpy()
-
-        # np_hist = np.histogram(values_for_hist, bins=bins)
-        # if np_hist[0].shape[0] > 512:
-        #     np_hist = np.histogram(values_for_hist, bins=512)
+        values = values_for_hist.detach().cpu().numpy()
 
         self.exp.log_histogram_3d(
-            values=values_for_hist, name=self._object_name(hist_name), step=self.step
+            values=values, name=self._object_name(hist_name), step=self.step
         )
 
-    def add_table(self, table_name, table: pd.DataFrame):
+    def add_table(self, table_name: str, table: pd.DataFrame) -> None:
         """
         Log table to the experiment tracker.
 
@@ -241,18 +247,19 @@ class CometMLWriter:
             table (DataFrame): table content.
         """
         self.exp.set_step(self.step)
-        # log_table does not support step directly
         self.exp.log_table(
             filename=self._object_name(table_name) + ".csv",
             tabular_data=table,
-            headers=True,
+            headers=[str(column) for column in table.columns],
         )
 
-    def add_images(self, image_names, images):
+    def add_images(
+        self, image_names: Sequence[str], images: Sequence[Tensor]
+    ) -> NoReturn:
         raise NotImplementedError()
 
-    def add_pr_curve(self, curve_name, curve):
+    def add_pr_curve(self, curve_name: str, curve: object) -> NoReturn:
         raise NotImplementedError()
 
-    def add_embedding(self, embedding_name, embedding):
+    def add_embedding(self, embedding_name: str, embedding: Tensor) -> NoReturn:
         raise NotImplementedError()
