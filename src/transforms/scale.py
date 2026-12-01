@@ -1,5 +1,5 @@
 import torch
-from torch import nn
+from torch import Tensor, nn
 
 
 class RandomScale1D(nn.Module):
@@ -8,10 +8,10 @@ class RandomScale1D(nn.Module):
     Used as an instance transform.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         """
         Args:
             x (Tensor): input tensor.

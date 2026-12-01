@@ -1,0 +1,24 @@
+_target_: src.logger.ComposedLogger
+_convert_: all
+project_name: "pytorch_template"
+workspace: null
+run_name: "testing"
+run_id: null
+mode: "online"
+loss_names: ["loss"]
+log_checkpoints: False
+id_length: 32
+writers:
+  - _target_: src.logger.LocalLogger
+    _partial_: true
+  - _target_: src.logger.CometMLWriter
+    _partial_: true
+    project_name: ${writer.project_name}
+    workspace: ${writer.workspace}
+    run_name: ${writer.run_name}
+    run_id: ${writer.run_id}
+    mode: ${writer.mode}
+    log_code: ${oc.select:writer.log_code,false}
+    log_graph: ${oc.select:writer.log_graph,false}
+    auto_metric_logging: ${oc.select:writer.auto_metric_logging,false}
+    auto_param_logging: ${oc.select:writer.auto_param_logging,false}

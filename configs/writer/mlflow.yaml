@@ -1,0 +1,9 @@
+_target_: src.logger.MLflowLogger
+experiment_name: pytorch_template
+tracking_uri: null
+artifact_location: null
+run_name: testing
+run_id: null
+loss_names: [loss]
+log_checkpoints: false
+id_length: 8

@@ -1,17 +1,21 @@
 import torch
 from torch import nn
 
+from src.loss.abstract import BaseLoss
 
-class ExampleLoss(nn.Module):
+
+class ExampleLoss(BaseLoss):
     """
     Example of a loss function to use.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.loss = nn.CrossEntropyLoss()
 
-    def forward(self, logits: torch.Tensor, labels: torch.Tensor, **batch):
+    def forward(
+        self, logits: torch.Tensor, labels: torch.Tensor, **batch: object
+    ) -> dict[str, torch.Tensor]:
         """
         Loss function calculation logic.
 

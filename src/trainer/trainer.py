@@ -1,5 +1,8 @@
-from src.metrics.tracker import MetricTracker
-from src.trainer.base_trainer import BaseTrainer
+import torch
+
+from src.datasets.utils.collate import Batch
+from src.metrics.tracker import BaseMetricTracker
+from src.trainer.abstract import BaseTrainer, RecoverableBatchOOM
 
 
 class Trainer(BaseTrainer):
@@ -7,7 +10,7 @@ class Trainer(BaseTrainer):
     Trainer class. Defines the logic of batch logging and processing.
     """
 
-    def process_batch(self, batch, metrics: MetricTracker):
+    def process_batch(self, batch: Batch, metrics: BaseMetricTracker) -> Batch:
         """
         Run batch through the model, compute metrics, compute loss,
         and do training step (during training stage).
@@ -18,7 +21,7 @@ class Trainer(BaseTrainer):
         Args:
             batch (dict): dict-based batch containing the data from
                 the dataloader.
-            metrics (MetricTracker): MetricTracker object that computes
+            metrics (BaseMetricTracker): MetricTracker object that computes
                 and aggregates the metrics. The metrics depend on the type of
                 the partition (train or inference).
         Returns:
@@ -26,54 +29,53 @@ class Trainer(BaseTrainer):
                 the dataloader (possibly transformed via batch transform),
                 model outputs, and losses.
         """
-        batch = self.move_batch_to_device(batch)
-        batch = self.transform_batch(batch)  # transform batch on device -- faster
+        try:
+            batch = self.prepare_batch(batch)
 
-        metric_funcs = self.metrics["inference"]
+            if self.is_train:
+                self.optimizer.zero_grad()
+
+            outputs = self.model(**batch)
+            batch.update(outputs)
+
+            all_losses = self.criterion(**batch)
+            batch.update(all_losses)
+            weight_key = self.cfg_trainer.get("loss_weight_key")
+            labels = batch.get("labels")
+            loss_weight = labels.shape[0] if labels is not None and labels.ndim else 1
+            if weight_key is not None:
+                weight = batch.get(weight_key)
+                if weight is None or weight.numel() != 1:
+                    raise ValueError(
+                        f"Loss weight field {weight_key!r} must be a scalar"
+                    )
+                count = weight.item()
+                if type(count) is not int or count < 1:
+                    raise ValueError(
+                        f"Loss weight field {weight_key!r} must be a positive integer"
+                    )
+                loss_weight = count
+
+            if self.is_train:
+                batch["loss"].backward()
+                self._clip_grad_norm()
+        except torch.cuda.OutOfMemoryError as error:
+            if not self.is_train or not self.skip_oom:
+                raise
+            raise RecoverableBatchOOM(str(error)) from error
+
         if self.is_train:
-            metric_funcs = self.metrics["train"]
-            self.optimizer.zero_grad()
-
-        outputs = self.model(**batch)
-        batch.update(outputs)
-
-        all_losses = self.criterion(**batch)
-        batch.update(all_losses)
-
-        if self.is_train:
-            batch["loss"].backward()  # sum of all losses is always called loss
-            self._clip_grad_norm()
             self.optimizer.step()
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()
 
-        # update metrics for each loss (in case of multiple losses)
         for loss_name in self.config.writer.loss_names:
-            metrics.update(loss_name, batch[loss_name].item())
+            metrics.update(loss_name, batch[loss_name], n=loss_weight)
 
-        for met in metric_funcs:
-            metrics.update(met.name, met(**batch))
+        metrics.update_batch(batch)
         return batch
 
-    def _log_batch(self, batch_idx, batch, mode="train"):
-        """
-        Log data from batch. Calls self.writer.add_* to log data
-        to the experiment tracker.
-
-        Args:
-            batch_idx (int): index of the current batch.
-            batch (dict): dict-based batch after going through
-                the 'process_batch' function.
-            mode (str): train or inference. Defines which logging
-                rules to apply.
-        """
-        # method to log data from you batch
-        # such as audio, text or images, for example
-
-        # logging scheme might be different for different partitions
-        if mode == "train":  # the method is called only every self.log_step steps
-            # Log Stuff
-            pass
-        else:
-            # Log Stuff
-            pass
+    def _process_training_batch(
+        self, batch: Batch, metrics: BaseMetricTracker
+    ) -> Batch:
+        return self.process_batch(batch, metrics)

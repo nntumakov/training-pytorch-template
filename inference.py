@@ -1,66 +1,49 @@
-import warnings
+from contextlib import ExitStack
+from pathlib import Path
 
 import hydra
-import torch
 from hydra.utils import instantiate
+from omegaconf import DictConfig, OmegaConf
 
-from src.datasets.data_utils import get_dataloaders
-from src.trainer import Inferencer
-from src.utils.init_utils import set_random_seed
-from src.utils.io_utils import ROOT_PATH
+from src.experiments.cli import print_metrics
+from src.experiments.evaluation import evaluate, flatten_metrics
+from src.logger import BaseWriter
+from src.logger.events import EventValue, run_stage
+from src.logger.runtime import run_file, run_logger, writer_session
+from src.utils.io import ROOT_PATH
 
-warnings.filterwarnings("ignore", category=UserWarning)
 
-
-@hydra.main(version_base=None, config_path="src/configs", config_name="inference")
-def main(config):
-    """
-    Main script for inference. Instantiates the model, metrics, and
-    dataloaders. Runs Inferencer to calculate metrics and (or)
-    save predictions.
-
-    Args:
-        config (DictConfig): hydra experiment config.
-    """
-    set_random_seed(config.inferencer.seed)
-
-    if config.inferencer.device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        device = config.inferencer.device
-
-    # setup data_loader instances
-    # batch_transforms should be put on device
-    dataloaders, batch_transforms = get_dataloaders(config, device)
-
-    # build model architecture, then print to console
-    model = instantiate(config.model).to(device)
-    print(model)
-
-    # get metrics
-    metrics = instantiate(config.metrics)
-
-    # save_path for model predictions
-    save_path = ROOT_PATH / "data" / "saved" / config.inferencer.save_path
-    save_path.mkdir(exist_ok=True, parents=True)
-
-    inferencer = Inferencer(
-        model=model,
-        config=config,
-        device=device,
-        dataloaders=dataloaders,
-        batch_transforms=batch_transforms,
-        save_path=save_path,
-        metrics=metrics,
-        skip_model_load=False,
-    )
-
-    logs = inferencer.run_inference()
-
-    for part in logs.keys():
-        for key, value in logs[part].items():
-            full_key = part + "_" + key
-            print(f"    {full_key:15s}: {value}")
+@hydra.main(version_base=None, config_path="configs", config_name="inference")
+def main(config: DictConfig) -> None:
+    context: dict[str, EventValue] = {}
+    with run_logger("inference", context=context) as logger, ExitStack() as resources:
+        with run_stage(logger, "setup"):
+            settings = config.inferencer
+            save_name: str | None = settings.save_path
+            output = (
+                ROOT_PATH / "data" / "saved" / save_name
+                if save_name is not None
+                else None
+            )
+            recipe = config.get("writer")
+            writer: BaseWriter | None = None
+            if recipe is not None:
+                context.update(run=recipe.run_name, run_id=recipe.get("run_id"))
+                log_dir = settings.get("log_dir")
+                directory = (
+                    Path(log_dir)
+                    if log_dir is not None
+                    else ROOT_PATH / "saved" / "inference" / recipe.run_name
+                )
+                directory.mkdir(parents=True, exist_ok=True)
+                resources.enter_context(run_file(logger, directory))
+                metadata = OmegaConf.to_container(config, resolve=True)
+                assert isinstance(metadata, dict)
+                metadata["_template_workflow"] = "inference"
+                writer = instantiate(recipe, logger, metadata)
+                resources.enter_context(writer_session(writer, logger, directory))
+        metrics = evaluate(config, output_dir=output, logger=logger, writer=writer)
+    print_metrics(flatten_metrics(metrics))
 
 
 if __name__ == "__main__":

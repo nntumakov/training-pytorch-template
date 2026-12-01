@@ -99,6 +99,7 @@ ENV/
 
 # mypy
 .mypy_cache/
+.ruff_cache/
 
 # input data, saved log, checkpoints, hydra outputs
 data/
@@ -106,6 +107,9 @@ input/
 saved/
 wandb/
 .cometml-runs/
+mlruns/
+mlartifacts/
+mlflow.db*
 outputs/
 
 # editor, os cache directory

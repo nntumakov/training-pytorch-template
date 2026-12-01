@@ -1,0 +1,8 @@
+schema: spec-driven
+
+context: |
+  Language: English. Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  This repository is a single-device PyTorch and Hydra research template with a synthetic classification example.
+  Read AGENTS.md for the documentation map and docs/architecture.md for current contracts.
+  Typical code changes cross configs/ and src/. Preserve existing batch and checkpoint contracts unless the change explicitly revises them.
+  The synthetic CPU smoke run works with W&B disabled. Use the regression tests, Ruff, and ty to verify changes as applicable.

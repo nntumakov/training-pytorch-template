@@ -1,0 +1,21 @@
+_target_: src.logger.ComposedLogger
+_convert_: all
+project_name: "pytorch_template"
+entity: null
+run_name: "testing"
+run_id: null
+mode: "online"
+loss_names: ["loss"]
+log_checkpoints: False
+id_length: 8
+writers:
+  - _target_: src.logger.LocalLogger
+    _partial_: true
+  - _target_: src.logger.WandBWriter
+    _partial_: true
+    project_name: ${writer.project_name}
+    entity: ${writer.entity}
+    run_name: ${writer.run_name}
+    run_id: ${writer.run_id}
+    mode: ${writer.mode}
+    save_code: ${oc.select:writer.save_code,false}

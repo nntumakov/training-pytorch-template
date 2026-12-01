@@ -1,0 +1,35 @@
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: stderr
+experiment:
+  _target_: src.experiments.cli.create_study_experiment
+base_config: baseline
+base_overrides:
+  - datasets=example_onebatchtest
+  - trainer.device=cpu
+  - trainer.n_epochs=1
+  - trainer.epoch_len=1
+  - dataloader.num_workers=0
+  - writer.mode=disabled
+evaluation_config: inference
+evaluation_overrides:
+  - inferencer.device=cpu
+  - dataloader.num_workers=0
+space:
+  optimizer.lr:
+    type: float
+    low: 0.0001
+    high: 0.001
+    log: true
+metric: MulticlassAccuracy
+direction: maximize
+n_trials: 2
+sampler_seed: 1
+validation_split: val
+final_splits: [test]
+output_dir: saved/tuning
+study_writer:
+  _target_: src.logger.LocalLogger
+  _partial_: true
+  directory: null
