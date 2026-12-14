@@ -1,6 +1,5 @@
 from collections.abc import Mapping, Sequence
 from math import isfinite
-from typing import TypedDict
 
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -8,13 +7,7 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
 from src.logger import BaseWriter
-
-
-class EpochRecord(TypedDict):
-    epoch: int
-    training: dict[str, float]
-    validation: dict[str, float]
-    learning_rates: list[float]
+from src.trainer.epochs import EpochRecord
 
 
 def _publish(figure: Figure, writer: BaseWriter, name: str) -> None:

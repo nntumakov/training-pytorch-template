@@ -1,7 +1,13 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
-from torchmetrics import Metric
 
 from src.metrics.abstract import PartitionMetric
+
+if TYPE_CHECKING:
+    from torchmetrics import Metric
 
 
 class ExampleMetric(PartitionMetric):

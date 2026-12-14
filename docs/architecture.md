@@ -2,6 +2,8 @@
 
 ## Composition and execution
 
+The [portable Python entry point](core.md) accepts an assembled trainer and ordinary mappings. Both it and the configured training experiment call `src.trainer.epochs.run_epochs` for selection, resume, early stopping and checkpoint publication. Hydra handles recipe construction, run snapshots and plots. The Python caller constructs components and owns the writer.
+
 `main.py` launches the `BaseExperiment` selected by the Hydra recipe. `train.py`, `inference.py`, and `tune.py` provide dedicated entry points. Hydra composes recipes from `configs/`. The training and evaluation workflows resolve the device, set the seed, and instantiate components. The training runtime uses plain PyTorch on one device. The baseline scheduler advances once per optimizer update. For loader-length epochs with `trainer.epoch_len=null`, give the baseline StepLR an explicit integer `lr_scheduler.step_size` or select a suitable scheduler.
 
 `BaseExperiment[ModelT].run()` calls `_fit() -> ModelT` and passes the same object
@@ -47,7 +49,7 @@ logging through a writer adapter's media methods.
 
 ## Data and batch contract
 
-`BaseDataset` resolves index records with `path` and `label` into samples with `data_object` and `labels`. The example caches generated tensors and index records on disk, using a per-split generator on a cache miss. `get_dataloaders` applies the shared collate function. The training loader shuffles and drops incomplete batches. Evaluation keeps all examples in dataset order, including when evaluating the `train` split.
+`BaseDataset` resolves index records with `path` and `label` into samples with `data_object` and `labels`. The example caches generated tensors and index records on disk, using a per-split generator on a cache miss. `get_dataloaders` uses the example collator by default and honors `dataloader.collate_fn` in a task recipe. The training loader shuffles and drops incomplete batches. Evaluation keeps all examples in dataset order, including when evaluating the `train` split.
 
 Instance transforms run during item loading. Batch transforms run after the configured tensor keys are moved to the target device. They are configured per phase and field. The example then expands the tensor dictionary into model kwargs, adds `logits`, calls the criterion, and adds `loss` and any named loss components. The flat dictionary keeps the example easy to extend, so key names are part of the interfaces of both entry points. Keep model outputs and loss keys distinct from the dataset inputs.
 

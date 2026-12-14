@@ -9,7 +9,9 @@ from unittest.mock import patch
 import torch
 from omegaconf import OmegaConf
 
+from src.datasets import DatasetItem
 from src.datasets.utils.collate import Batch
+from src.datasets.utils.core import get_dataloaders
 from src.experiments import TrainExperiment
 from src.experiments.evaluation import evaluate
 from src.metrics.tracker import MetricTracker
@@ -17,6 +19,10 @@ from src.model import BaselineModel
 from src.trainer import Trainer
 from src.utils.io import directory_lock
 from tests.support import PlainClassifier, RecordingWriter, recipe
+
+
+def collate_features(items: list[DatasetItem], width: int) -> Batch:
+    return {"features": torch.stack([item["data_object"][:width] for item in items])}
 
 
 @contextmanager
@@ -101,6 +107,18 @@ class ComponentWiringTest(unittest.TestCase):
     def test_existing_config_selects_the_baseline_model(self) -> None:
         result = TrainExperiment(recipe(), output_dir=self.root / "baseline").run()
         self.assertIsInstance(result.model, BaselineModel)
+
+    def test_configured_collator_reaches_training_and_evaluation(self) -> None:
+        config = recipe(
+            **{
+                "+dataloader.collate_fn": f"{{_target_:{__name__}.collate_features,_partial_:true,width:7}}"
+            }
+        )
+        for training in (True, False):
+            loaders, _ = get_dataloaders(config, "cpu", training=training)
+            for loader in loaders.values():
+                batch = next(iter(loader))
+                self.assertEqual(tuple(batch["features"].shape), (10, 7))
 
     def test_hydra_can_select_task_loops(self) -> None:
         config = recipe(

@@ -13,6 +13,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from src.logger.utils import setup_logging
+from src.trainer.checkpoint import resume_checkpoint as resume_checkpoint
 from src.utils.io import ROOT_PATH
 
 
@@ -112,18 +113,6 @@ def training_output(root: Path, name: str) -> Path:
     ):
         raise ValueError(f"writer.run_name must name a directory within {root}")
     return destination
-
-
-def resume_checkpoint(save_dir: Path, name: str | Path) -> Path:
-    """Resolve a completed checkpoint owned by the current run directory."""
-    checkpoint = (save_dir / name).resolve()
-    if not checkpoint.is_relative_to(save_dir.resolve()):
-        raise ValueError(
-            "trainer.resume_from must point inside the training run directory"
-        )
-    if not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
-    return checkpoint
 
 
 def saving_init(save_dir: Path, config: DictConfig) -> None:

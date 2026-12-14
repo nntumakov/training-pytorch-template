@@ -67,7 +67,7 @@ class CheckpointTest(unittest.TestCase):
 
     def test_resume_preserves_original_snapshot_and_run_id(self) -> None:
         with TemporaryDirectory() as directory:
-            run = Path(directory) / "run"
+            run = Path(directory).resolve() / "run"
             config = OmegaConf.create(
                 {
                     "trainer": {"resume_from": None},
