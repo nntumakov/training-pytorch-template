@@ -7,6 +7,8 @@ A single-device PyTorch and Hydra template for reproducible training, evaluation
 - `tune.py` uses Optuna to choose a candidate on validation and evaluate it on the final splits.
 - `BaseExperiment` defines the Python extension interface. Your experiment fits a model, evaluates that same object, and returns it with its metrics.
 
+For a [minimal Python workflow](docs/core.md), use the same trainer and checkpoint policy with PyTorch, tqdm and your own components.
+
 ## Quick start
 
 Use Git, [uv](https://docs.astral.sh/uv/), and Python 3.10–3.12. The commands below select Python 3.12 and use the repository lockfile. Run them from the repository root in a POSIX shell.

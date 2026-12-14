@@ -1,18 +1,23 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from typing import TYPE_CHECKING, Union
 
-from matplotlib.figure import Figure
-from numpy.typing import NDArray
-from pandas import DataFrame
-from PIL.Image import Image
 from torch import Tensor
 
 from src.logger.events import RunEvent
 
-ImageData = str | Path | Tensor | NDArray | Image
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+    from numpy.typing import NDArray
+    from pandas import DataFrame
+    from PIL.Image import Image
+
+ImageData = Union[str, Path, Tensor, "NDArray", "Image"]
 
 
 class BaseWriter(ABC):

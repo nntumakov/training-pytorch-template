@@ -122,7 +122,7 @@ class ExperimentWorkflowTest(unittest.TestCase):
     def test_resuming_a_branch_finds_the_numbered_best_checkpoint(self) -> None:
         training = self.training_recipe("trainer.n_epochs=3", "trainer.save_period=1")
         with TemporaryDirectory() as directory:
-            root = Path(directory) / "run"
+            root = Path(directory).resolve() / "run"
             with patch.object(
                 Trainer,
                 "validate",
@@ -267,7 +267,7 @@ class ExperimentWorkflowTest(unittest.TestCase):
             TemporaryDirectory() as directory,
             patch.object(Trainer, "train_epoch", train_epoch),
         ):
-            root = Path(directory)
+            root = Path(directory).resolve()
             with patch.object(
                 Trainer,
                 "validate",

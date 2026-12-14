@@ -1,15 +1,19 @@
+from __future__ import annotations
+
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from logging import Logger
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from matplotlib.figure import Figure
-from pandas import DataFrame
 from torch import Tensor
 
 from src.logger.abstract import BaseWriter, ImageData
 from src.logger.events import RunEvent
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+    from pandas import DataFrame
 
 WriterFactory = Callable[[Logger, dict[str, Any]], BaseWriter]
 

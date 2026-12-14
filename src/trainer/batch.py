@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from torch import device as TorchDevice
 
 from src.datasets.utils.collate import Batch
-from src.datasets.utils.core import BatchTransforms
+from src.datasets.utils.partitions import BatchTransforms
 
 
 def prepare_batch(

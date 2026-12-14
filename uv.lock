@@ -2766,6 +2766,12 @@ tuning = [
     { name = "optuna" },
 ]
 
+[package.dev-dependencies]
+core = [
+    { name = "torch" },
+    { name = "tqdm" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "alembic", marker = "extra == 'mlflow'" },
@@ -2790,6 +2796,12 @@ requires-dist = [
     { name = "wandb" },
 ]
 provides-extras = ["dev", "tuning", "mlflow"]
+
+[package.metadata.requires-dev]
+core = [
+    { name = "torch", specifier = "==2.2.0" },
+    { name = "tqdm" },
+]
 
 [[package]]
 name = "triton"

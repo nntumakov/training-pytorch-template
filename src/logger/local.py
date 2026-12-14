@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
@@ -5,19 +7,18 @@ from math import isfinite
 from pathlib import Path
 from shutil import copyfile
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
-import numpy as np
-from matplotlib.figure import Figure
-from numpy.typing import NDArray
-from pandas import DataFrame
-from PIL import Image
 from torch import Tensor
-from torchvision.transforms.functional import to_pil_image
 
 from src.logger.abstract import BaseWriter, ImageData
 from src.logger.events import RunEvent
-from src.logger.utils import write_wav
 from src.utils.io import write_json
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+    from numpy.typing import NDArray
+    from pandas import DataFrame
 
 
 @contextmanager
@@ -102,6 +103,9 @@ class LocalLogger(BaseWriter):
             copyfile(source, temporary)
 
     def _write_image(self, name: str, image: ImageData) -> None:
+        from PIL import Image
+        from torchvision.transforms.functional import to_pil_image
+
         with _publish_file(self._media(name, ".png")) as destination:
             if isinstance(image, (str, Path)):
                 with Image.open(image) as opened:
@@ -114,6 +118,8 @@ class LocalLogger(BaseWriter):
     def _write_audio(
         self, name: str, samples: NDArray, sample_rate: int | None
     ) -> None:
+        from src.logger.utils import write_wav
+
         with _publish_file(self._media(name, ".wav")) as temporary:
             write_wav(temporary, samples, sample_rate)
 
@@ -124,6 +130,8 @@ class LocalLogger(BaseWriter):
     def _write_histogram(
         self, name: str, values: NDArray, bins: int | str | None
     ) -> None:
+        import numpy as np
+
         counts, edges = np.histogram(
             values[np.isfinite(values)], bins=10 if bins is None else bins
         )
@@ -138,6 +146,8 @@ class LocalLogger(BaseWriter):
             table.to_csv(temporary, index=False)
 
     def add_embedding(self, embedding_name: str, embedding: Tensor) -> None:
+        import numpy as np
+
         with _publish_file(
             self._media(self._object_name(embedding_name), ".npy")
         ) as temporary:

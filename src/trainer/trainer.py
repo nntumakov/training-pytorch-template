@@ -10,6 +10,11 @@ class Trainer(BaseTrainer):
     Trainer class. Defines the logic of batch logging and processing.
     """
 
+    def forward_batch(self, batch: Batch) -> None:
+        """Add model outputs and losses to the prepared batch."""
+        batch.update(self.model(**batch))
+        batch.update(self.criterion(**batch))
+
     def process_batch(self, batch: Batch, metrics: BaseMetricTracker) -> Batch:
         """
         Run batch through the model, compute metrics, compute loss,
@@ -35,11 +40,7 @@ class Trainer(BaseTrainer):
             if self.is_train:
                 self.optimizer.zero_grad()
 
-            outputs = self.model(**batch)
-            batch.update(outputs)
-
-            all_losses = self.criterion(**batch)
-            batch.update(all_losses)
+            self.forward_batch(batch)
             weight_key = self.cfg_trainer.get("loss_weight_key")
             labels = batch.get("labels")
             loss_weight = labels.shape[0] if labels is not None and labels.ndim else 1
@@ -69,7 +70,7 @@ class Trainer(BaseTrainer):
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()
 
-        for loss_name in self.config.writer.loss_names:
+        for loss_name in self.config["writer"]["loss_names"]:
             metrics.update(loss_name, batch[loss_name], n=loss_weight)
 
         metrics.update_batch(batch)

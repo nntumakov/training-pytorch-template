@@ -27,7 +27,7 @@ class CLIWorkflowTest(unittest.TestCase):
         torch.set_num_threads(1)
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
+        root = Path(temporary.name).resolve()
         self.cli = root / "cli"
         self.python = root / "python"
         self.python.mkdir()

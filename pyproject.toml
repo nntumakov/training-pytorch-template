@@ -23,6 +23,9 @@ dependencies = [
     "hydra-core",
 ]
 
+[dependency-groups]
+core = ["torch==2.2.0", "tqdm"]
+
 [project.optional-dependencies]
 dev = [
     "pre-commit>=4",

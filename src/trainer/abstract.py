@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from omegaconf import DictConfig
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
 from torch.optim import Optimizer
@@ -15,7 +14,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from src.datasets.utils.collate import Batch
-from src.datasets.utils.core import BatchTransforms, inf_loop, select_splits
+from src.datasets.utils.partitions import BatchTransforms, inf_loop, select_splits
 from src.logger import BaseWriter
 from src.logger.events import emit_event, run_stage
 from src.metrics import Metrics
@@ -38,7 +37,7 @@ class BaseTrainer(ABC):
         metrics: Metrics,
         optimizer: Optimizer,
         lr_scheduler: LRScheduler | None,
-        config: DictConfig,
+        config: Mapping[str, Any],
         device: str | torch.device,
         dataloaders: Mapping[str, DataLoader[Batch]],
         logger: Logger,
@@ -60,7 +59,7 @@ class BaseTrainer(ABC):
             optimizer (Optimizer): optimizer for the model.
             lr_scheduler (LRScheduler): learning rate scheduler for the
                 optimizer.
-            config (DictConfig): experiment config containing training config.
+            config (Mapping): experiment config containing training config.
             device (str): device for tensors and model.
             dataloaders (dict[DataLoader]): dataloaders for different
                 sets of data.
@@ -79,13 +78,13 @@ class BaseTrainer(ABC):
         self.is_train = True
 
         self.config = config
-        self.cfg_trainer = self.config.trainer
+        self.cfg_trainer = self.config["trainer"]
 
         self.device = device
         self.skip_oom = skip_oom
 
         self.logger = logger
-        self.log_step = config.trainer.get("log_step", 50)
+        self.log_step = self.cfg_trainer.get("log_step", 50)
 
         self.model = model
         self.criterion = criterion
@@ -111,11 +110,13 @@ class BaseTrainer(ABC):
         self.metrics = metrics
         if train_metrics is None:
             train_metrics = MetricTracker(
-                *self.config.writer.loss_names, "grad_norm", metrics=metrics["train"]
+                *self.config["writer"]["loss_names"],
+                "grad_norm",
+                metrics=metrics["train"],
             )
         if evaluation_metrics is None:
             evaluation_metrics = MetricTracker(
-                *self.config.writer.loss_names, metrics=metrics["inference"]
+                *self.config["writer"]["loss_names"], metrics=metrics["inference"]
             )
         self.train_metrics = train_metrics
         self.evaluation_metrics = evaluation_metrics
@@ -241,7 +242,7 @@ class BaseTrainer(ABC):
         return prepare_batch(
             batch,
             device=self.device,
-            device_tensors=self.cfg_trainer.device_tensors,
+            device_tensors=self.cfg_trainer["device_tensors"],
             transforms=self.batch_transforms,
             phase="train" if self.is_train else "inference",
         )
@@ -344,7 +345,7 @@ class BaseInferencer(ABC):
     def __init__(
         self,
         model: nn.Module,
-        config: DictConfig,
+        config: Mapping[str, Any],
         device: str | torch.device,
         dataloaders: Mapping[str, DataLoader[Batch]],
         save_path: str | Path | None,
@@ -357,7 +358,7 @@ class BaseInferencer(ABC):
         writer: BaseWriter | None = None,
     ) -> None:
         """Configure the model, partitions and tracker for evaluation."""
-        self.device_tensors: Sequence[str] = config.inferencer.device_tensors
+        self.device_tensors: Sequence[str] = config["inferencer"]["device_tensors"]
 
         self.device = device
 
@@ -377,7 +378,7 @@ class BaseInferencer(ABC):
         self.evaluation_metrics = evaluation_metrics
 
         if not skip_model_load:
-            checkpoint = config.inferencer.get("from_pretrained")
+            checkpoint = config["inferencer"].get("from_pretrained")
             source = str(checkpoint) if checkpoint is not None else None
             with run_stage(self.logger, "weights", source=source):
                 if checkpoint is None:
